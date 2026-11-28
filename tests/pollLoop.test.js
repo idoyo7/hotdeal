@@ -10,6 +10,7 @@ import {
   runOnceFailed,
   computeNextWaitMs,
   selectPollPhase,
+  incompleteCycleError,
 } from '../dist/entrypoints/pollLoop.js';
 
 const captureLog = async (run) => {
@@ -248,7 +249,7 @@ test('nextPollLoopStateOnSuccess(partial): 실패 카운트는 0, consecutiveBlo
 });
 
 test('nextPollLoopStateOnSuccess(partial): 실패가 쌓여 있었다면 readiness 복구를 알린다', () => {
-  const r = nextPollLoopStateOnSuccess({ consecutiveFailures: 5, consecutiveBlocked: 5, lastFailureBlocked: true }, true);
+  const r = nextPollLoopStateOnSuccess({ consecutiveFailures: 5, consecutiveBlocked: 5, lastFailureBlocked: true, consecutiveNonBlockedFailures: 5 }, true);
   assert.equal(r.readinessChanged, true);
   assert.equal(r.state.consecutiveFailures, 0);
   assert.equal(r.state.consecutiveBlocked, 6);
@@ -259,7 +260,7 @@ test('runPollAttempt: blocked:true 를 반환하면 부분 성공으로 처리�
   const readiness = [];
   const state = await runPollAttempt(
     async () => ({ blocked: true }),
-    { consecutiveFailures: 5, consecutiveBlocked: 2, lastFailureBlocked: true },
+    { consecutiveFailures: 5, consecutiveBlocked: 2, lastFailureBlocked: true, consecutiveNonBlockedFailures: 5 },
     (r) => readiness.push(r),
     (o) => outcomes.push(o)
   );
@@ -302,4 +303,94 @@ test('runPollAttempt: cancelled 는 상태·readiness·outcome 을 건드리지 
   assert.equal(state, before);
   assert.deepEqual(outcomes, []);
   assert.deepEqual(readiness, []);
+});
+
+const runFailures = async (kinds, initial = { consecutiveFailures: 0 }) => {
+  const { AntiBotBlockedError } = await import('../dist/monitor.js');
+  const readiness = [];
+  let state = initial;
+  await captureLog(async () => {
+    for (const kind of kinds) {
+      state = await runPollAttempt(
+        async () => {
+          throw kind === 'b' ? new AntiBotBlockedError('blocked') : new Error('boom');
+        },
+        state,
+        (r) => readiness.push(r)
+      );
+    }
+  });
+  return { state, readiness };
+};
+
+test('readiness: 차단 5회 이상 연속이어도 내리지 않고 consecutiveFailures 는 전체를 센다', async () => {
+  const { state, readiness } = await runFailures(['b', 'b', 'b', 'b', 'b', 'b']);
+  assert.deepEqual(readiness, []);
+  assert.equal(state.consecutiveFailures, 6);
+  assert.equal(state.consecutiveBlocked, 6);
+  assert.equal(state.consecutiveNonBlockedFailures, 0);
+});
+
+test('readiness: 비차단 5회 연속이면 5번째에 한 번 내린다', async () => {
+  const { readiness } = await runFailures(['n', 'n', 'n', 'n']);
+  assert.deepEqual(readiness, []);
+  const r5 = await runFailures(['n', 'n', 'n', 'n', 'n']);
+  assert.deepEqual(r5.readiness, [false]);
+});
+
+test('readiness: 차단은 비차단 연속 횟수를 늘리지도 끊지도 않는다', async () => {
+  // n n b n b n n -> 비차단 5회 (차단이 끼어도 합산)
+  const { state, readiness } = await runFailures(['n', 'n', 'b', 'n', 'b', 'n', 'n']);
+  assert.equal(state.consecutiveNonBlockedFailures, 5);
+  assert.equal(state.consecutiveFailures, 7);
+  assert.deepEqual(readiness, [false]);
+  // 차단만 4 + 비차단 4 = 8 실패여도 비차단 4 < 5 라 안 내림
+  const mixed = await runFailures(['b', 'b', 'b', 'b', 'n', 'n', 'n', 'n']);
+  assert.deepEqual(mixed.readiness, []);
+});
+
+test('readiness: 내려간 뒤 차단이 와도 유지(재호출 없음), 이후 성공하면 복구', async () => {
+  const down = await runFailures(['n', 'n', 'n', 'n', 'n']);
+  assert.deepEqual(down.readiness, [false]);
+  const afterBlock = await runFailures(['b', 'b'], down.state);
+  assert.deepEqual(afterBlock.readiness, []);
+  const readiness = [];
+  const recovered = await runPollAttempt(async () => {}, afterBlock.state, (r) => readiness.push(r));
+  assert.deepEqual(readiness, [true]);
+  assert.equal(recovered.consecutiveFailures, 0);
+  assert.equal(recovered.consecutiveNonBlockedFailures ?? 0, 0);
+});
+
+test('readiness: 내려간 뒤 부분 성공도 복구시키고, 차단만 있던 뒤 성공은 markReady 를 건드리지 않는다', async () => {
+  const down = await runFailures(['n', 'n', 'n', 'n', 'n']);
+  const readiness = [];
+  await runPollAttempt(async () => ({ blocked: true }), down.state, (r) => readiness.push(r));
+  assert.deepEqual(readiness, [true]);
+
+  const blockedOnly = await runFailures(['b', 'b', 'b']);
+  const r2 = [];
+  await runPollAttempt(async () => {}, blockedOnly.state, (r) => r2.push(r));
+  assert.deepEqual(r2, []);
+});
+
+test('incompleteCycleError: technicalAbort 사이클은 비차단 실패로 집계되고 성공 지표를 건드리지 않는다', async () => {
+  assert.equal(incompleteCycleError({ technicalAbort: false }), undefined);
+  const err = incompleteCycleError({ technicalAbort: true });
+  assert.ok(err instanceof Error);
+
+  const outcomes = [];
+  const state = await captureLog(() =>
+    runPollAttempt(
+      async () => {
+        throw incompleteCycleError({ technicalAbort: true });
+      },
+      { consecutiveFailures: 0 },
+      () => {},
+      (o) => outcomes.push(o)
+    )
+  ).then((r) => r.result);
+  assert.deepEqual(outcomes, ['failed']);
+  assert.equal(state.consecutiveNonBlockedFailures, 1);
+  assert.equal(state.lastFailureBlocked, false);
+  assert.equal(computeNextWaitMs(state, waitConfig), 1000);
 });

@@ -94,7 +94,13 @@ const getSharedBrowser = async (config: AppConfig): Promise<Browser> => {
  * 응답 없는 브라우저를 버린다: 참조를 즉시 비워 다음 요청이 새로 만들게 하고,
  * 쿠키 캐시도 비운다. close 는 기다리지 않고(멈출 수 있음) 실패는 무시한다.
  */
-const discardSharedBrowser = (): void => {
+const discardSharedBrowser = (target?: Browser): void => {
+  // 시도가 시작할 때 쓴 브라우저(target)가 이미 교체됐다면 그 옛 브라우저만 닫는다 —
+  // 새 공유 브라우저와 쿠키 캐시는 옛 시도의 늦은 실패에 휘둘리면 안 된다.
+  if (target && target !== sharedBrowser) {
+    void target.close().catch(() => {});
+    return;
+  }
   const browser = sharedBrowser;
   sharedBrowser = undefined;
   sharedBrowserConfig = undefined;
@@ -557,6 +563,8 @@ type CandidateFetchResult = {
   body?: string;
   notes: string[];
   blocked: boolean;
+  /** 브라우저 쪽 마감 초과(차단 증거 없음). 호출부는 남은 후보·미러·보드 시도를 중단한다. */
+  deadlineExceeded?: boolean;
 };
 
 const BLOCK_STATUSES = new Set([403, 429, 430]);
@@ -688,13 +696,60 @@ export const waitForChallengeToClear = async (
 // 컨텍스트 정리·쿠키 읽기처럼 Playwright 가 타임아웃을 주지 않는 호출의 개별 상한.
 const PLAYWRIGHT_CLEANUP_TIMEOUT_MS = 5000;
 // 한 번의 시도 전체 마감 = 네비게이션 + 로드 후 대기 + 챌린지 대기 + 이 여유(브라우저 기동·쿠키·정리).
-const PLAYWRIGHT_ATTEMPT_SLACK_MS = 20_000;
+let playwrightAttemptSlackMs = 20_000;
 
-type PlaywrightFetchResult = { body?: string; note: string; blocked: boolean };
+type PlaywrightFetchResult = {
+  body?: string;
+  note: string;
+  blocked: boolean;
+  deadlineExceeded?: boolean;
+};
+
+// 시도 중 관측한 사실. 마감 초과를 어떻게 분류할지의 근거다.
+// - sawMarker: 차단 증거(마커를 읽었거나 goto 가 차단 상태코드를 받음). 챌린지 통과나 정상 본문 확보 시 해제.
+// - body: 마커 없는 정상 본문을 이미 확보했다면 그 본문. 이후 쿠키/정리 단계의 마감은 결과를 바꾸지 않는다.
+type PlaywrightAttemptProgress = { sawMarker: boolean; body?: string; browser?: Browser };
+
+const deadlineResult = (
+  progress: PlaywrightAttemptProgress,
+  note: string
+): PlaywrightFetchResult =>
+  progress.body !== undefined
+    ? { body: progress.body, note: 'playwright ok', blocked: false }
+    : { note, blocked: progress.sawMarker, deadlineExceeded: !progress.sawMarker };
+
+type PlaywrightInner = (
+  candidateUrl: string,
+  userAgent: string,
+  config: AppConfig,
+  progress: PlaywrightAttemptProgress
+) => Promise<PlaywrightFetchResult>;
+
+// 테스트 전용 주입점: Playwright 없이 마감·조기 종료 경로를 검증한다.
+let playwrightInner: PlaywrightInner | undefined;
+export const __testing = {
+  setPlaywrightInner(fn: PlaywrightInner | undefined): void {
+    playwrightInner = fn;
+  },
+  setAttemptSlackMs(ms: number): void {
+    playwrightAttemptSlackMs = ms;
+  },
+  /** 가짜 브라우저를 공유 브라우저로 설치한다(실제 Playwright 없이 내부 경로 검증). */
+  installBrowser(browser: unknown, config: AppConfig): void {
+    sharedBrowser = browser as Browser;
+    sharedBrowserConfig = getBrowserConfigKey(config);
+    sharedBrowserCreatedAt = Date.now();
+  },
+  resetBrowser(): void {
+    discardSharedBrowser();
+  },
+};
 
 /**
  * 시도 전체가 유한 시간 안에 끝나도록 감싼다. 마감을 넘기면 브라우저가 멈춘 것으로 보고
- * 공유 브라우저와 쿠키 캐시를 버린 뒤 blocked 로 돌려준다(리더 Lease 는 폴 루프가 멈춰도
+ * 공유 브라우저와 쿠키 캐시를 버린 뒤 돌려준다. 차단 마커를 읽은 뒤의 마감이면 blocked(차단 증거),
+ * 마커를 한 번도 못 봤으면 blocked 가 아닌 기술적 실패(deadlineExceeded) — 브라우저가 죽은 장애를
+ * "기다리면 풀리는 anti-bot 차단"으로 오분류하면 쿨다운만 늘고 readiness/알람이 놓친다(리더 Lease 는 폴 루프가 멈춰도
  * 계속 갱신되므로, 여기서 끝내지 못하면 아무도 승계하지 못한다).
  */
 const fetchCandidateByPlaywright = async (
@@ -706,10 +761,11 @@ const fetchCandidateByPlaywright = async (
     config.playwrightNavigationTimeoutMs +
     Math.max(0, config.playwrightWaitAfterLoadMs ?? 0) +
     Math.max(0, config.playwrightChallengeWaitMs ?? 0) +
-    PLAYWRIGHT_ATTEMPT_SLACK_MS;
+    playwrightAttemptSlackMs;
+  const progress: PlaywrightAttemptProgress = { sawMarker: false };
   try {
     return await raceWithDeadline(
-      fetchCandidateByPlaywrightUnbounded(candidateUrl, userAgent, config),
+      (playwrightInner ?? fetchCandidateByPlaywrightUnbounded)(candidateUrl, userAgent, config, progress),
       budgetMs,
       'playwright attempt'
     );
@@ -718,25 +774,36 @@ const fetchCandidateByPlaywright = async (
       const message = error instanceof Error ? error.message : '알 수 없는 오류';
       return { note: `playwright request error: ${message}`, blocked: false };
     }
-    discardSharedBrowser();
+    discardSharedBrowser(progress.browser);
     logger.warn('playwright attempt exceeded deadline; browser discarded', {
       event: 'monitor.fetch.deadline',
       url: candidateUrl,
       budgetMs,
+      sawMarker: progress.sawMarker,
     });
-    return { note: 'playwright attempt exceeded deadline', blocked: true };
+    return deadlineResult(progress, 'playwright attempt exceeded deadline');
   }
 };
 
-const fetchCandidateByPlaywrightUnbounded = async (
-  candidateUrl: string,
-  userAgent: string,
-  config: AppConfig
+const looksLikeBoardPage = (body: string, url: string, config: AppConfig): boolean => {
+  try {
+    return extractWithFallback(load(body), url, config).length > 0;
+  } catch {
+    return false;
+  }
+};
+
+const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
+  candidateUrl,
+  userAgent,
+  config,
+  progress
 ): Promise<PlaywrightFetchResult> => {
   let context: Awaited<ReturnType<Browser['newContext']>> | undefined;
 
   try {
     const browser = await getSharedBrowser(config);
+    progress.browser = browser;
 
     context = await browser.newContext({
       userAgent,
@@ -765,10 +832,18 @@ const fetchCandidateByPlaywrightUnbounded = async (
     });
 
     const page = await context.newPage();
-    await page.goto(candidateUrl, {
+    const response = await page.goto(candidateUrl, {
       waitUntil: 'domcontentloaded',
       timeout: config.playwrightNavigationTimeoutMs,
     });
+    // 차단 상태코드(403/429/430)는 본문과 별개의 차단 증거다. 운영에서는 마커 없는 본문
+    // (예: {"error":-1,"message":"보안 시스템에 의해 접속이 일시 차단되었습니다"}, 빈 본문,
+    // Too Many Requests)으로도 오므로 마커 부재를 "정상"으로 해석하면 안 된다.
+    let statusMarker: string | undefined;
+    if (response && BLOCK_STATUSES.has(response.status())) {
+      statusMarker = `http_status_${response.status()}`;
+      progress.sawMarker = true;
+    }
 
     if (config.playwrightWaitAfterLoadMs > 0) {
       await page.waitForTimeout(config.playwrightWaitAfterLoadMs);
@@ -781,6 +856,9 @@ const fetchCandidateByPlaywrightUnbounded = async (
     );
 
     let marker = findBlockMarker(body);
+    if (marker !== undefined) {
+      progress.sawMarker = true;
+    }
     const challengeWaitMs = config.playwrightChallengeWaitMs ?? 0;
     if (marker !== undefined && challengeWaitMs > 0) {
       const detectedMarker = marker;
@@ -800,14 +878,27 @@ const fetchCandidateByPlaywrightUnbounded = async (
       });
     }
 
-    if (marker === undefined && persistCookies) {
+    // 증거 해제(통과 확인) 기준: 마커가 없어야 하고, 차단 상태코드를 받았던 시도라면 추가로
+    // 본문이 실제 게시판 페이지로 파싱돼야 한다(기존 파서가 게시글 1건 이상). 상태코드가
+    // 정상이었던 시도는 마커 부재만으로 정상이다. 상태코드 차단 + 게시판 아님이면 본문 내용과
+    // 무관하게 blocked.
+    const cleared = marker === undefined && (statusMarker === undefined || looksLikeBoardPage(body, candidateUrl, config));
+    if (cleared) {
+      progress.sawMarker = false;
+      progress.body = body;
+    }
+    const blockedBy = cleared ? undefined : (marker ?? statusMarker);
+
+    // 쿠키는 이 시도가 쓴 브라우저가 아직 현재 공유 브라우저일 때만 기록한다 —
+    // 늦게 끝난 옛 브라우저의 쿠키가 새 브라우저에 주입되는 걸 막는다.
+    if (blockedBy === undefined && persistCookies) {
       try {
         const cookies = await raceWithDeadline(
           context.cookies(),
           PLAYWRIGHT_CLEANUP_TIMEOUT_MS,
           'context.cookies'
         );
-        if (cookies.length > 0) {
+        if (cookies.length > 0 && sharedBrowser === browser) {
           cookieJar.set(userAgent, cookies);
         }
       } catch {
@@ -815,11 +906,11 @@ const fetchCandidateByPlaywrightUnbounded = async (
       }
     }
 
-    if (marker !== undefined) {
+    if (blockedBy !== undefined) {
       logger.warn('anti-bot block detected', {
         event: 'monitor.fetch.blocked',
         url: candidateUrl,
-        marker,
+        marker: blockedBy,
       });
       return {
         note: 'playwright blocked by anti-bot page',
@@ -834,10 +925,19 @@ const fetchCandidateByPlaywrightUnbounded = async (
     };
   } catch (error) {
     if (error instanceof DeadlineExceededError) {
-      discardSharedBrowser();
-      return { note: `playwright ${error.message}`, blocked: true };
+      discardSharedBrowser(progress.browser);
+      logger.warn('playwright call exceeded deadline; browser discarded', {
+        event: 'monitor.fetch.deadline',
+        url: candidateUrl,
+        sawMarker: progress.sawMarker,
+      });
+      return deadlineResult(progress, `playwright ${error.message}`);
     }
     const message = error instanceof Error ? error.message : '알 수 없는 오류';
+    // 차단 증거(마커/차단 상태코드)를 이미 얻었는데 정상 본문을 못 얻은 채 난 예외는 차단으로 본다.
+    if (progress.sawMarker && progress.body === undefined) {
+      return { note: `playwright request error after block evidence: ${message}`, blocked: true };
+    }
     return {
       note: `playwright request error: ${message}`,
       blocked: false,
@@ -847,8 +947,8 @@ const fetchCandidateByPlaywrightUnbounded = async (
       try {
         await raceWithDeadline(context.close(), PLAYWRIGHT_CLEANUP_TIMEOUT_MS, 'context.close');
       } catch {
-        // close 가 멈췄거나 실패 — 컨텍스트가 남아 새는 걸 막으려 브라우저째 버린다.
-        discardSharedBrowser();
+        // close 가 멈췄거나 실패 — 컨텍스트가 남아 새는 걸 막으려 브라우저째 버린다(그 브라우저가 아직 현재일 때만 공유 참조 폐기).
+        discardSharedBrowser(progress.browser);
       }
     }
   }
@@ -879,11 +979,16 @@ const fetchCandidateBody = async (
       body: playwright.body,
       notes,
       blocked: playwright.blocked,
+      deadlineExceeded: playwright.deadlineExceeded,
     };
   }
 
   const playwright = await fetchCandidateByPlaywright(candidateUrl, userAgent, config);
   notes.push(playwright.note);
+  // 브라우저가 멈춘 마감 초과는 HTTP fallback 도 시도하지 않고 바로 끝낸다(요청 증가 방지).
+  if (playwright.deadlineExceeded) {
+    return { notes, blocked: false, deadlineExceeded: true };
+  }
   if (playwright.body) {
     return {
       body: playwright.body,
@@ -1135,6 +1240,8 @@ const fetchFromBoardSource = async (
   usedMirror: boolean;
   blocked: boolean;
   aborted: boolean;
+  /** 브라우저 마감 초과로 중단(차단 아님). */
+  technicalAbort?: boolean;
 }> => {
   const posts: HotdealPost[] = [];
   const attempts: string[] = [];
@@ -1166,6 +1273,14 @@ const fetchFromBoardSource = async (
         }
         for (const note of fetched.notes) {
           attempts.push(`${requestSummary} ${note}`);
+        }
+
+        // 브라우저가 마감을 넘겨 멈췄으면(차단 증거 없음) 남은 후보·페이지·미러를 두드리지 않고 중단한다.
+        // 시도마다 마감(수십 초~분)을 다 쓰며 요청만 늘리는 것을 막는다 — 분류만 차단 abort 와 다르다.
+        if (fetched.deadlineExceeded) {
+          return {
+            posts, attempts, nextOffset: attemptIndex, usedMirror, blocked, aborted: false, technicalAbort: true,
+          };
         }
 
         // 차단되면 남은 후보·페이지·미러를 더 두드리지 않고 즉시 중단한다.
@@ -1269,6 +1384,11 @@ export type FetchLatestResult = {
   posts: HotdealPost[];
   /** 안티봇 차단으로 보드 순회가 중단됐는지. true 여도 posts 는 중단 전까지 받은 글(1건 이상)이다. */
   blocked: boolean;
+  /**
+   * 브라우저 마감 초과(차단 증거 없음)로 보드 순회를 마치지 못했다. posts 는 중단 전까지 받은 글이며
+   * 호출부는 처리하되 사이클을 성공으로 세면 안 된다.
+   */
+  technicalAbort: boolean;
 };
 
 export const fetchLatestPosts = async (config: AppConfig): Promise<FetchLatestResult> => {
@@ -1281,12 +1401,13 @@ export const fetchLatestPosts = async (config: AppConfig): Promise<FetchLatestRe
   let totalFetched = 0;
   const pacer: RequestPacer = { requestCount: 0 };
   let abortedByBlock = false;
+  let abortedByDeadline = false; // 일부 보드만 순회하고 브라우저 마감으로 중단
 
   // 각 boardUrl은 독립적인 크롤링 소스 — 전부 순회
   for (let index = 0; index < boardCount; index += 1) {
     const boardUrl = config.boardUrls[index]!;
     const boardStartedAt = Date.now();
-    const { posts, attempts, nextOffset, usedMirror, blocked, aborted } = await fetchFromBoardSource(
+    const { posts, attempts, nextOffset, usedMirror, blocked, aborted, technicalAbort } = await fetchFromBoardSource(
       boardUrl,
       config,
       seen,
@@ -1309,6 +1430,17 @@ export const fetchLatestPosts = async (config: AppConfig): Promise<FetchLatestRe
       blocked,
     });
 
+    if (technicalAbort) {
+      logger.warn('fetch aborted due to browser deadline', {
+        event: 'monitor.fetch.technicalAbort',
+        url: boardUrl,
+        requestCount: pacer.requestCount,
+        collectedBeforeAbort: totalFetched,
+      });
+      abortedByDeadline = true;
+      break;
+    }
+
     if (aborted) {
       logger.warn('fetch aborted due to anti-bot block', {
         event: 'monitor.fetch.aborted',
@@ -1329,6 +1461,11 @@ export const fetchLatestPosts = async (config: AppConfig): Promise<FetchLatestRe
     );
   }
 
+  if (abortedByDeadline && totalFetched === 0) {
+    const summary = allAttempts.slice(-6).join(' | ');
+    throw new Error(`Browser deadline exceeded; aborted without block evidence. Attempts: ${summary}`);
+  }
+
   if (totalFetched === 0) {
     const summary = allAttempts.slice(-6).join(' | ');
     throw new Error(`No valid board content found. Attempts: ${summary}`);
@@ -1346,7 +1483,7 @@ export const fetchLatestPosts = async (config: AppConfig): Promise<FetchLatestRe
     });
   }
 
-  return { posts: titled, blocked: abortedByBlock };
+  return { posts: titled, blocked: abortedByBlock, technicalAbort: abortedByDeadline };
 };
 
 export const findMatchingPosts = (posts: HotdealPost[], keywords: string[]): HotdealPost[] => {

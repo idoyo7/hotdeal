@@ -12,6 +12,7 @@ import {
   extractChallengeSnippet,
   raceWithDeadline,
   DeadlineExceededError,
+  __testing,
 } from '../dist/monitor.js';
 
 const makePost = (title, hoursAgo, hasDate = true) => ({
@@ -886,4 +887,361 @@ test('raceWithDeadline: 마감 초과 시 DeadlineExceededError, 진 promise 의
 test('raceWithDeadline: 제때 끝나면 값을 돌려주고 타이머를 남기지 않는다', async () => {
   assert.equal(await raceWithDeadline(Promise.resolve(7), 60_000, 'x'), 7);
   await assert.rejects(raceWithDeadline(Promise.reject(new Error('e')), 60_000, 'x'), /e/);
+});
+
+const deadlineConfig = (overrides = {}) =>
+  baseTestConfig(
+    ['https://www.fmkorea.com/index.php?mid=a', 'https://m.fmkorea.com/index.php?mid=b'],
+    {
+      crawlMode: 'playwright',
+      abortOnBlock: true,
+      playwrightNavigationTimeoutMs: 20,
+      playwrightWaitAfterLoadMs: 0,
+      playwrightChallengeWaitMs: 0,
+      maxPagesPerPoll: 3,
+      ...overrides,
+    }
+  );
+
+test('마커 없이 브라우저 마감 초과: blocked 가 아닌 일반 실패, 첫 시도 뒤 후보·미러·보드 요청 중단', async () => {
+  let innerCalls = 0;
+  let httpCalls = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { httpCalls += 1; return new Response('', { status: 200 }); };
+  __testing.setPlaywrightInner(() => { innerCalls += 1; return new Promise(() => {}); });
+  __testing.setAttemptSlackMs(30);
+  try {
+    const { captured, result: error } = await captureLog(() =>
+      fetchLatestPosts(deadlineConfig()).then(() => undefined, (e) => e)
+    );
+    assert.ok(error instanceof Error);
+    assert.ok(!(error instanceof AntiBotBlockedError));
+    assert.match(error.message, /deadline/i);
+    assert.equal(innerCalls, 1, '마감 초과 뒤 추가 후보/페이지/미러/보드 시도가 없어야 한다');
+    assert.equal(httpCalls, 0);
+    const dl = parsedLogs(captured).filter((e) => e.event === 'monitor.fetch.deadline');
+    assert.equal(dl.length, 1);
+    assert.equal(dl[0].sawMarker, false);
+  } finally {
+    __testing.setPlaywrightInner(undefined);
+    __testing.setAttemptSlackMs(20_000);
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('마커를 본 뒤 마감 초과: 차단 증거가 있으므로 AntiBotBlockedError', async () => {
+  let innerCalls = 0;
+  __testing.setPlaywrightInner((_u, _ua, _c, progress) => {
+    innerCalls += 1;
+    progress.sawMarker = true;
+    return new Promise(() => {});
+  });
+  __testing.setAttemptSlackMs(30);
+  try {
+    const { captured, result: error } = await captureLog(() =>
+      fetchLatestPosts(deadlineConfig()).then(() => undefined, (e) => e)
+    );
+    assert.ok(error instanceof AntiBotBlockedError);
+    assert.equal(innerCalls, 1);
+    const dl = parsedLogs(captured).filter((e) => e.event === 'monitor.fetch.deadline');
+    assert.equal(dl[0].sawMarker, true);
+  } finally {
+    __testing.setPlaywrightInner(undefined);
+    __testing.setAttemptSlackMs(20_000);
+  }
+});
+
+test('마감 초과 사이클은 폴 루프에서 비차단 실패로 집계되고 5회 누적 시 readiness 를 내린다', async () => {
+  const { runPollAttempt } = await import('../dist/entrypoints/pollLoop.js');
+  __testing.setPlaywrightInner(() => new Promise(() => {}));
+  __testing.setAttemptSlackMs(10);
+  const outcomes = [];
+  const readiness = [];
+  let state = { consecutiveFailures: 0 };
+  try {
+    await captureLog(async () => {
+      for (let i = 0; i < 5; i += 1) {
+        state = await runPollAttempt(
+          async () => { await fetchLatestPosts(deadlineConfig()); },
+          state,
+          (r) => readiness.push(r),
+          (o) => outcomes.push(o)
+        );
+      }
+    });
+  } finally {
+    __testing.setPlaywrightInner(undefined);
+    __testing.setAttemptSlackMs(20_000);
+  }
+  assert.deepEqual(outcomes, ['failed', 'failed', 'failed', 'failed', 'failed']);
+  assert.equal(state.consecutiveNonBlockedFailures, 5);
+  assert.equal(state.consecutiveBlocked, 0);
+  assert.deepEqual(readiness, [false]);
+});
+
+const POSTS_HTML = (id, label) =>
+  `<html><body><a href="https://www.fmkorea.com/${id}">${label} 특가</a></body></html>`;
+
+const fakeBrowser = (pageFactory, { cookies = async () => [], close = async () => {} } = {}) => ({
+  isConnected: () => true,
+  close: async () => {},
+  newContext: async () => ({
+    addCookies: async () => {},
+    route: async () => {},
+    newPage: async () => pageFactory(),
+    cookies,
+    close,
+  }),
+});
+
+const pwConfig = (overrides = {}) =>
+  deadlineConfig({
+    boardUrls: ['https://www.fmkorea.com/index.php?mid=a'],
+    boardUrl: 'https://www.fmkorea.com/index.php?mid=a',
+    boardMirrorFallback: false,
+    ddosCheckCandidate: false,
+    ...overrides,
+  });
+
+test('챌린지 통과 뒤 쿠키 조회가 멈춰 마감돼도 차단이 아닌 정상 본문을 반환한다', async () => {
+  let n = 0;
+  const config = pwConfig({
+    playwrightNavigationTimeoutMs: 500,
+    playwrightChallengeWaitMs: 3000,
+    abortOnBlock: true,
+  });
+  __testing.installBrowser(
+    fakeBrowser(
+      () => ({
+        goto: async () => ({ status: () => 200 }),
+        waitForTimeout: async () => {},
+        content: async () => (++n === 1 ? MARKER_HTML : POSTS_HTML(7000001, '통과')),
+      }),
+      { cookies: () => new Promise(() => {}), close: () => new Promise(() => {}) }
+    ),
+    config
+  );
+  __testing.setAttemptSlackMs(400);
+  try {
+    const { posts, blocked } = await captureLog(() => fetchLatestPosts(config)).then((r) => r.result);
+    assert.equal(blocked, false);
+    assert.equal(posts.length, 1);
+  } finally {
+    __testing.setAttemptSlackMs(20_000);
+    __testing.resetBrowser();
+  }
+});
+
+test('goto 가 429 를 받은 뒤 content() 가 멈추면 차단 증거로 분류한다', async () => {
+  const config = pwConfig({ playwrightNavigationTimeoutMs: 30 });
+  __testing.installBrowser(
+    fakeBrowser(() => ({
+      goto: async () => ({ status: () => 429 }),
+      waitForTimeout: async () => {},
+      content: () => new Promise(() => {}),
+    })),
+    config
+  );
+  try {
+    const { captured, result: error } = await captureLog(() =>
+      fetchLatestPosts(config).then(() => undefined, (e) => e)
+    );
+    assert.ok(error instanceof AntiBotBlockedError);
+    const dl = parsedLogs(captured).filter((e) => e.event === 'monitor.fetch.deadline');
+    assert.equal(dl[0].sawMarker, true);
+  } finally {
+    __testing.resetBrowser();
+  }
+});
+
+test('goto 가 200 이면 content() 마감은 여전히 비차단 기술 실패', async () => {
+  const config = pwConfig({ playwrightNavigationTimeoutMs: 30 });
+  __testing.installBrowser(
+    fakeBrowser(() => ({
+      goto: async () => ({ status: () => 200 }),
+      waitForTimeout: async () => {},
+      content: () => new Promise(() => {}),
+    })),
+    config
+  );
+  try {
+    const { result: error } = await captureLog(() =>
+      fetchLatestPosts(config).then(() => undefined, (e) => e)
+    );
+    assert.ok(error instanceof Error && !(error instanceof AntiBotBlockedError));
+  } finally {
+    __testing.resetBrowser();
+  }
+});
+
+test('첫 보드 수집 뒤 둘째 보드 기술적 마감: 글은 반환하고 technicalAbort:true, 이후 보드 요청 없음', async () => {
+  let calls = 0;
+  __testing.setPlaywrightInner(async (url) => {
+    calls += 1;
+    if (url.includes('mid=a')) return { body: POSTS_HTML(7100001, '첫보드'), note: 'ok', blocked: false };
+    return { note: 'deadline', blocked: false, deadlineExceeded: true };
+  });
+  try {
+    const config = deadlineConfig({
+      boardUrls: [
+        'https://www.fmkorea.com/index.php?mid=a',
+        'https://www.fmkorea.com/index.php?mid=b',
+        'https://www.fmkorea.com/index.php?mid=c',
+      ],
+      boardMirrorFallback: false,
+      ddosCheckCandidate: false,
+      maxPagesPerPoll: 1,
+    });
+    const { captured, result } = await captureLog(() => fetchLatestPosts(config));
+    assert.equal(result.posts.length, 1);
+    assert.equal(result.blocked, false);
+    assert.equal(result.technicalAbort, true);
+    assert.equal(calls, 2, '셋째 보드는 요청하지 않는다');
+    assert.ok(parsedLogs(captured).some((e) => e.event === 'monitor.fetch.technicalAbort'));
+  } finally {
+    __testing.setPlaywrightInner(undefined);
+  }
+});
+
+const statusPage = (status, content) => () => ({
+  goto: async () => ({ status: () => status }),
+  waitForTimeout: async () => {},
+  content,
+});
+
+const runBlockedCase = async (status, content, extra = {}) => {
+  const config = pwConfig({ playwrightNavigationTimeoutMs: 200, ...extra });
+  __testing.installBrowser(fakeBrowser(statusPage(status, content)), config);
+  try {
+    return await captureLog(() => fetchLatestPosts(config).then((r) => r, (e) => e)).then((r) => r.result);
+  } finally {
+    __testing.resetBrowser();
+  }
+};
+
+test('429 + 빈 본문 / 마커 없는 오류 본문 / content() 예외 / 비게시판 본문은 모두 차단으로 분류된다', async () => {
+  const cases = [
+    async () => '',
+    async () => 'Too Many Requests',
+    async () => '{"error":-1,"message":"보안 시스템에 의해 접속이 일시 차단되었습니다. 잠시 후 다시 시도해주세요."}',
+    async () => { throw new Error('Execution context was destroyed'); },
+  ];
+  for (const content of cases) {
+    const result = await runBlockedCase(429, content);
+    assert.ok(result instanceof AntiBotBlockedError, String(result));
+  }
+  for (const status of [403, 430]) {
+    assert.ok((await runBlockedCase(status, async () => '')) instanceof AntiBotBlockedError);
+  }
+});
+
+test('200 정상 응답은 차단 아님', async () => {
+  const result = await runBlockedCase(200, async () => POSTS_HTML(7200001, '정상'));
+  assert.equal(result.blocked, false);
+  assert.equal(result.posts.length, 1);
+});
+
+test('429 로 시작했어도 챌린지가 통과돼 게시판 본문을 확보하면 차단 증거가 해제된다', async () => {
+  let n = 0;
+  const result = await runBlockedCase(
+    429,
+    async () => (++n === 1 ? MARKER_HTML : POSTS_HTML(7300001, '통과')),
+    { playwrightChallengeWaitMs: 3000 }
+  );
+  assert.equal(result.blocked, false);
+  assert.equal(result.posts.length, 1);
+});
+
+test('429 상태에서 마커만 사라지고 게시판 본문이 아니면 해제하지 않는다', async () => {
+  let n = 0;
+  const result = await runBlockedCase(
+    429,
+    async () => (++n === 1 ? MARKER_HTML : '<html><body>빈 페이지</body></html>'),
+    { playwrightChallengeWaitMs: 3000 }
+  );
+  assert.ok(result instanceof AntiBotBlockedError);
+});
+
+test('보드 2개: A 정상, B 429(마커 없음) 이면 partial(blocked:true, A 의 글) 이고 B 의 추가 후보 요청이 없다', async () => {
+  const gotos = [];
+  const config = deadlineConfig({
+    boardUrls: ['https://www.fmkorea.com/index.php?mid=a', 'https://www.fmkorea.com/index.php?mid=b'],
+    boardMirrorFallback: false,
+    ddosCheckCandidate: true,
+    maxPagesPerPoll: 3,
+    playwrightNavigationTimeoutMs: 200,
+  });
+  __testing.installBrowser(
+    fakeBrowser(() => {
+      let current = '';
+      return {
+        goto: async (url) => {
+          gotos.push(url);
+          current = url;
+          return { status: () => (url.includes('mid=b') ? 429 : 200) };
+        },
+        waitForTimeout: async () => {},
+        content: async () => (current.includes('mid=b') ? '' : POSTS_HTML(7400001, 'A보드')),
+      };
+    }),
+    config
+  );
+  try {
+    const { result } = await captureLog(() => fetchLatestPosts(config));
+    assert.equal(result.blocked, true);
+    assert.equal(result.posts.length, 1);
+    assert.equal(gotos.filter((u) => u.includes('mid=b')).length, 1);
+  } finally {
+    __testing.resetBrowser();
+  }
+});
+
+test('옛 브라우저의 늦은 cookies()/close() 실패가 새 브라우저의 쿠키 캐시·공유 상태를 건드리지 않는다', async () => {
+  let resolveCookies;
+  let rejectClose;
+  const closedB = [];
+  const addedB = [];
+  const config = pwConfig({ playwrightNavigationTimeoutMs: 200, playwrightPersistCookies: true });
+  const browserA = fakeBrowser(
+    statusPage(200, async () => POSTS_HTML(7500001, 'A')),
+    {
+      cookies: () => new Promise((resolve) => { resolveCookies = resolve; }),
+      close: () => new Promise((_, reject) => { rejectClose = reject; }),
+    }
+  );
+  __testing.installBrowser(browserA, config);
+  __testing.setAttemptSlackMs(50);
+  try {
+    // 시도 1: 정상 본문을 읽은 뒤 쿠키 조회가 멈춰 전체 마감 -> 정상 본문 반환, A 폐기
+    const first = await captureLog(() => fetchLatestPosts(config)).then((r) => r.result);
+    assert.equal(first.posts.length, 1);
+
+    // 새 브라우저 B 가 현재 공유 브라우저가 된다
+    const browserB = {
+      isConnected: () => true,
+      close: async () => { closedB.push(true); },
+      newContext: async () => ({
+        addCookies: async (c) => { addedB.push(c); },
+        route: async () => {},
+        newPage: async () => statusPage(200, async () => POSTS_HTML(7500002, 'B'))(),
+        cookies: async () => [],
+        close: async () => {},
+      }),
+    };
+    __testing.installBrowser(browserB, config);
+
+    // 옛 A 의 늦은 완료/실패
+    resolveCookies([{ name: 'a_cookie', value: '1', domain: '.fmkorea.com', path: '/' }]);
+    await new Promise((r) => setTimeout(r, 20));
+    rejectClose(new Error('late close failure'));
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(closedB.length, 0, 'B 가 폐기되면 안 된다');
+    const second = await captureLog(() => fetchLatestPosts(config)).then((r) => r.result);
+    assert.equal(second.posts.length, 1);
+    assert.equal(addedB.length, 0, 'A 의 쿠키가 B 에 주입되면 안 된다');
+  } finally {
+    __testing.setAttemptSlackMs(20_000);
+    __testing.resetBrowser();
+  }
 });
