@@ -1267,8 +1267,16 @@ const fetchFromBoardSource = async (
   aborted: boolean;
   /** 브라우저 마감 초과로 중단(차단 아님). */
   technicalAbort?: boolean;
+  /** 중복 제거 전에 파싱된 글 수(다른 보드와 겹쳐 새 글이 0이어도 > 0). */
+  parsedCount: number;
+  /**
+   * 미러·대체 후보까지 시도하고도 파싱된 글이 한 건도 없고, 원인이 차단(blocked/aborted)이나
+   * 브라우저 마감 중단이 아닌 보드 fetch 실패. 차단·마감은 별도 경로로 집계한다.
+   */
+  failed: boolean;
 }> => {
   const posts: HotdealPost[] = [];
+  let parsedCount = 0;
   const attempts: string[] = [];
   const mirrors = dedupeUrls([
     boardUrl,
@@ -1305,12 +1313,13 @@ const fetchFromBoardSource = async (
         if (fetched.deadlineExceeded) {
           return {
             posts, attempts, nextOffset: attemptIndex, usedMirror, blocked, aborted: false, technicalAbort: true,
+            parsedCount, failed: false,
           };
         }
 
         // 차단되면 남은 후보·페이지·미러를 더 두드리지 않고 즉시 중단한다.
         if (fetched.blocked && config.abortOnBlock) {
-          return { posts, attempts, nextOffset: attemptIndex, usedMirror, blocked, aborted: true };
+          return { posts, attempts, nextOffset: attemptIndex, usedMirror, blocked, aborted: true, parsedCount, failed: false };
         }
 
         if (!fetched.body) {
@@ -1334,6 +1343,7 @@ const fetchFromBoardSource = async (
           continue;
         }
 
+        parsedCount += all.length;
         pageHasPosts = true;
         boardHasPosts = true;
         posts.push(...newPosts);
@@ -1364,7 +1374,9 @@ const fetchFromBoardSource = async (
     }
   }
 
-  return { posts, attempts, nextOffset: attemptIndex, usedMirror, blocked, aborted: false };
+  // blocked 인데 abortOnBlock=false 라 중단 없이 끝난 경우도 원인이 차단이므로 fetch 실패로 세지 않는다.
+  const failed = parsedCount === 0 && !blocked;
+  return { posts, attempts, nextOffset: attemptIndex, usedMirror, blocked, aborted: false, parsedCount, failed };
 };
 
 // 보드별 결과를 라운드로빈으로 섞는다 — 순차 하드컷(ceil(limit/N))은 뒤에
@@ -1432,7 +1444,7 @@ export const fetchLatestPosts = async (config: AppConfig): Promise<FetchLatestRe
   for (let index = 0; index < boardCount; index += 1) {
     const boardUrl = config.boardUrls[index]!;
     const boardStartedAt = Date.now();
-    const { posts, attempts, nextOffset, usedMirror, blocked, aborted, technicalAbort } = await fetchFromBoardSource(
+    const { posts, attempts, nextOffset, usedMirror, blocked, aborted, technicalAbort, parsedCount, failed } = await fetchFromBoardSource(
       boardUrl,
       config,
       seen,
@@ -1450,10 +1462,21 @@ export const fetchLatestPosts = async (config: AppConfig): Promise<FetchLatestRe
       event: 'monitor.fetch.board',
       url: boardUrl,
       postCount: posts.length,
+      parsedCount,
       durationMs: Date.now() - boardStartedAt,
       usedMirror,
       blocked,
     });
+
+    if (failed) {
+      logger.error('board fetch failed: no posts parsed', undefined, {
+        event: 'monitor.fetch.board.failed',
+        url: boardUrl,
+        attempts: attempts.slice(-6),
+        durationMs: Date.now() - boardStartedAt,
+      });
+      metrics.inc('hotdeal_board_fetch_failed_total');
+    }
 
     if (technicalAbort) {
       logger.warn('fetch aborted due to browser deadline', {

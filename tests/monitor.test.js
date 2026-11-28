@@ -1370,3 +1370,109 @@ test('200 + 첫 content() 예외: 기존대로 대기 없이 일반 실패(차�
   assert.ok(result instanceof Error && !(result instanceof AntiBotBlockedError));
   assert.deepEqual(counts, { passed: 0, timeout: 0 });
 });
+
+const captureAllLogs = async (run) => {
+  const captured = [];
+  const originals = { log: console.log, warn: console.warn, error: console.error };
+  console.log = (...args) => captured.push(args.join(' '));
+  console.warn = (...args) => captured.push(args.join(' '));
+  console.error = (...args) => captured.push(args.join(' '));
+  try {
+    const result = await run();
+    return { captured: captured.map((line) => JSON.parse(line)), result };
+  } finally {
+    Object.assign(console, originals);
+  }
+};
+
+test('board that parses 0 posts is counted as failed while others succeed', async () => {
+  const { metrics } = await import('../dist/metrics.js');
+  metrics.reset();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) =>
+    String(url).includes('mid=okboard')
+      ? new Response(makeBoardHtml(9400000, 2, '정상'), { status: 200 })
+      : new Response('<html><body>empty</body></html>', { status: 200 });
+  try {
+    const okUrl = 'https://www.fmkorea.com/index.php?mid=okboard';
+    const emptyUrl = 'https://www.fmkorea.com/index.php?mid=emptyboard';
+    const { captured, result } = await captureAllLogs(() => fetchLatestPosts(baseTestConfig([okUrl, emptyUrl])));
+    assert.equal(result.posts.length, 2);
+    assert.equal(metrics.get('hotdeal_board_fetch_failed_total'), 1);
+    const failed = captured.filter((e) => e.event === 'monitor.fetch.board.failed');
+    assert.equal(failed.length, 1);
+    assert.equal(failed[0].level, 'error');
+    assert.equal(failed[0].url, emptyUrl);
+    assert.ok(Array.isArray(failed[0].attempts) && failed[0].attempts.length <= 6);
+    const boardLogs = captured.filter((e) => e.event === 'monitor.fetch.board');
+    assert.equal(boardLogs.find((e) => e.url === okUrl).parsedCount, 2);
+    assert.equal(boardLogs.find((e) => e.url === emptyUrl).parsedCount, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('all boards failing throws but still records one failure per board', async () => {
+  const { metrics } = await import('../dist/metrics.js');
+  metrics.reset();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('<html><body>empty</body></html>', { status: 200 });
+  try {
+    const config = baseTestConfig([
+      'https://www.fmkorea.com/index.php?mid=a',
+      'https://www.fmkorea.com/index.php?mid=b',
+    ]);
+    const { captured, result } = await captureAllLogs(() =>
+      fetchLatestPosts(config).then(() => undefined, (error) => error)
+    );
+    assert.match(String(result), /No valid board content found/);
+    assert.equal(metrics.get('hotdeal_board_fetch_failed_total'), 2);
+    assert.equal(captured.filter((e) => e.event === 'monitor.fetch.board.failed').length, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('board whose posts all overlap earlier boards is not a failure', async () => {
+  const { metrics } = await import('../dist/metrics.js');
+  metrics.reset();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(makeBoardHtml(9500000, 2, '중복'), { status: 200 });
+  try {
+    const config = baseTestConfig([
+      'https://www.fmkorea.com/index.php?mid=x',
+      'https://www.fmkorea.com/index.php?mid=y',
+    ]);
+    const { captured, result } = await captureAllLogs(() => fetchLatestPosts(config));
+    assert.equal(result.posts.length, 2);
+    assert.equal(metrics.get('hotdeal_board_fetch_failed_total'), 0);
+    assert.equal(captured.filter((e) => e.event === 'monitor.fetch.board.failed').length, 0);
+    const second = captured.filter((e) => e.event === 'monitor.fetch.board')[1];
+    assert.equal(second.postCount, 0);
+    assert.ok(second.parsedCount > 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('blocked boards (aborted or not) do not increment the board failure counter', async () => {
+  const { metrics } = await import('../dist/metrics.js');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) =>
+    String(url).includes('mid=okboard')
+      ? new Response(makeBoardHtml(9600000, 1, '정상'), { status: 200 })
+      : new Response('<html><body>에펨코리아 보안 시스템</body></html>', { status: 200 });
+  try {
+    const boards = ['https://www.fmkorea.com/index.php?mid=okboard', 'https://www.fmkorea.com/index.php?mid=secured'];
+    for (const abortOnBlock of [true, false]) {
+      metrics.reset();
+      const { captured } = await captureAllLogs(() =>
+        fetchLatestPosts(baseTestConfig(boards, { abortOnBlock, boardMirrorFallback: false }))
+      );
+      assert.equal(metrics.get('hotdeal_board_fetch_failed_total'), 0, `abortOnBlock=${abortOnBlock}`);
+      assert.equal(captured.filter((e) => e.event === 'monitor.fetch.board.failed').length, 0);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

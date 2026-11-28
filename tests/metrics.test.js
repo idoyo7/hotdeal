@@ -21,6 +21,7 @@ test('render: 모든 메트릭/라벨 조합이 0으로 미리 초기화된다',
     'hotdeal_consecutive_blocked',
     'hotdeal_consecutive_failures',
     'hotdeal_posts_fetched_total',
+    'hotdeal_board_fetch_failed_total',
     'hotdeal_next_poll_timestamp_seconds',
   ]) {
     assert.match(out, new RegExp(`^${name} 0$`, 'm'));
