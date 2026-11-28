@@ -8,6 +8,10 @@ import {
   deriveBoardMirrors,
   fetchLatestPosts,
   findMatchingPosts,
+  waitForChallengeToClear,
+  extractChallengeSnippet,
+  raceWithDeadline,
+  DeadlineExceededError,
 } from '../dist/monitor.js';
 
 const makePost = (title, hoursAgo, hasDate = true) => ({
@@ -67,7 +71,7 @@ test('fetchLatestPosts prefers descriptive title over vote-count anchor for same
   globalThis.fetch = async () => new Response(html, { status: 200 });
 
   try {
-    const posts = await fetchLatestPosts({
+    const { posts } = await fetchLatestPosts({
       boardUrl: 'https://www.fmkorea.com/index.php?mid=hotdeal&page=2',
       boardUrls: ['https://www.fmkorea.com/index.php?mid=hotdeal&page=2'],
       crawlMode: 'http',
@@ -132,7 +136,7 @@ test('fetchLatestPosts treats plain and trending FMKorea URLs as the same post',
   globalThis.fetch = async () => new Response(html, { status: 200 });
 
   try {
-    const posts = await fetchLatestPosts({
+    const { posts } = await fetchLatestPosts({
       boardUrl: 'https://www.fmkorea.com/index.php?mid=hotdeal&page=2',
       boardUrls: ['https://www.fmkorea.com/index.php?mid=hotdeal&page=2'],
       crawlMode: 'http',
@@ -265,7 +269,7 @@ test('fetchLatestPosts rejects listing-page links that never resolve to a post i
   globalThis.fetch = async () => new Response(html, { status: 200 });
 
   try {
-    const posts = await fetchLatestPosts({
+    const { posts } = await fetchLatestPosts({
       boardUrl: 'https://www.fmkorea.com/index.php?mid=hotdeal&page=2',
       boardUrls: ['https://www.fmkorea.com/index.php?mid=hotdeal&page=2'],
       crawlMode: 'http',
@@ -330,7 +334,7 @@ test('fetchLatestPosts legacy DOM fallback works only when enabled', async () =>
   globalThis.fetch = async () => new Response(html, { status: 200 });
 
   try {
-    const posts = await fetchLatestPosts({
+    const { posts } = await fetchLatestPosts({
       boardUrl: 'https://www.fmkorea.com/index.php?mid=hotdeal&page=2',
       boardUrls: ['https://www.fmkorea.com/index.php?mid=hotdeal&page=2'],
       crawlMode: 'http',
@@ -478,7 +482,7 @@ test('fetchLatestPosts logs monitor.fetch.board once per board with url/postCoun
 
   try {
     const config = baseTestConfig([boardUrl]);
-    const { captured, result: posts } = await captureLog(() => fetchLatestPosts(config));
+    const { captured, result: posts } = await captureLog(async () => (await fetchLatestPosts(config)).posts);
 
     assert.strictEqual(posts.length, 2);
 
@@ -512,7 +516,7 @@ test('fetchLatestPosts logs monitor.fetch.blocked with a marker and reports bloc
 
   try {
     const config = baseTestConfig([blockedBoardUrl, okBoardUrl]);
-    const { captured, result: posts } = await captureLog(() => fetchLatestPosts(config));
+    const { captured, result: posts } = await captureLog(async () => (await fetchLatestPosts(config)).posts);
 
     assert.strictEqual(posts.length, 1);
 
@@ -549,7 +553,7 @@ test('fetchLatestPosts does not treat a normal page reflecting its own ddosCheck
 
   try {
     const config = baseTestConfig([boardUrl]);
-    const posts = await fetchLatestPosts(config);
+    const { posts } = await fetchLatestPosts(config);
     assert.strictEqual(posts.length, 1);
   } finally {
     globalThis.fetch = originalFetch;
@@ -594,7 +598,7 @@ test('fetchLatestPosts round-robins the shared per-poll cap so equal boards spli
 
   try {
     const config = baseTestConfig(boardUrls, { maxItemsPerPoll: 30 });
-    const { captured, result: posts } = await captureLog(() => fetchLatestPosts(config));
+    const { captured, result: posts } = await captureLog(async () => (await fetchLatestPosts(config)).posts);
 
     assert.strictEqual(posts.length, 30);
     assert.strictEqual(countByLinkPrefix(posts, '1'), 10, '보드1이 정확히 10건이어야 한다');
@@ -634,7 +638,7 @@ test('fetchLatestPosts lets later boards use the slots an earlier board could no
 
   try {
     const config = baseTestConfig(boardUrls, { maxItemsPerPoll: 30 });
-    const posts = await fetchLatestPosts(config);
+    const { posts } = await fetchLatestPosts(config);
     assert.strictEqual(posts.length, 30, '보드1이 못 채운 슬롯을 뒤 보드가 채워 총 30건이어야 한다');
     assert.strictEqual(
       countByLinkPrefix(posts, '1'),
@@ -671,7 +675,7 @@ test('fetchLatestPosts does not drop posts when total collected already fits und
 
   try {
     const config = baseTestConfig(boardUrls, { maxItemsPerPoll: 30 });
-    const { captured, result: posts } = await captureLog(() => fetchLatestPosts(config));
+    const { captured, result: posts } = await captureLog(async () => (await fetchLatestPosts(config)).posts);
 
     assert.strictEqual(posts.length, 30, '수확한 22+8건이 상한 30 안에 다 들어가야 한다');
     assert.strictEqual(countByLinkPrefix(posts, '1'), 22, '보드1의 22건이 전부 살아야 한다');
@@ -749,10 +753,137 @@ test('fetchLatestPosts treats an all-seen page as valid (no extra candidate/mirr
       'https://m.fmkorea.com/index.php?mid=x',
       'https://m.fmkorea.com/index.php?mid=y',
     ]);
-    const { result: posts } = await captureLog(() => fetchLatestPosts(config));
+    const { result: posts } = await captureLog(async () => (await fetchLatestPosts(config)).posts);
     assert.equal(posts.length, 2);
     assert.equal(urls.length, 2, 'board 당 1회 요청만');
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('fetchLatestPosts returns partial posts with blocked:true when a later board aborts', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('mid=okboard')) {
+      return new Response(makeBoardHtml(9200000, 3, '정상보드'), { status: 200 });
+    }
+    return new Response('<html><body>에펨코리아 보안 시스템</body></html>', { status: 200 });
+  };
+  try {
+    const config = baseTestConfig(
+      ['https://www.fmkorea.com/index.php?mid=okboard', 'https://www.fmkorea.com/index.php?mid=secured'],
+      { abortOnBlock: true, boardMirrorFallback: false }
+    );
+    const { captured, result } = await captureLog(() => fetchLatestPosts(config));
+    assert.equal(result.blocked, true);
+    assert.equal(result.posts.length, 3);
+    const aborted = parsedLogs(captured).filter((e) => e.event === 'monitor.fetch.aborted');
+    assert.equal(aborted.length, 1);
+    assert.equal(aborted[0].collectedBeforeAbort, 3);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('fetchLatestPosts reports blocked:false on a clean cycle', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(makeBoardHtml(9300000, 2, '정상'), { status: 200 });
+  try {
+    const config = baseTestConfig(['https://www.fmkorea.com/index.php?mid=okboard'], { abortOnBlock: true });
+    const result = await fetchLatestPosts(config);
+    assert.equal(result.blocked, false);
+    assert.equal(result.posts.length, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+const MARKER_HTML = '<html><head><title>잠시만요</title></head><body><script>x=1</script>에펨코리아 보안 시스템 잠깐 기다려 주세요</body></html>';
+const OK_HTML = '<html><body>정상 페이지</body></html>';
+
+const fakeClock = () => {
+  let t = 0;
+  return { now: () => t, sleep: async (ms) => { t += ms; } };
+};
+
+test('waitForChallengeToClear: 마커가 사라지면 passed 와 새 본문을 돌려준다', async () => {
+  const clock = fakeClock();
+  let calls = 0;
+  const page = { content: async () => (++calls >= 3 ? OK_HTML : MARKER_HTML) };
+  const result = await waitForChallengeToClear(page, MARKER_HTML, { maxWaitMs: 30000, ...clock });
+  assert.equal(result.outcome, 'passed');
+  assert.equal(result.body, OK_HTML);
+  assert.equal(result.waitedMs, 6000);
+  assert.equal(calls, 3);
+});
+
+test('waitForChallengeToClear: 네비게이션 중 content() 예외는 삼키고 계속 폴링한다', async () => {
+  const clock = fakeClock();
+  let calls = 0;
+  const page = {
+    content: async () => {
+      calls += 1;
+      if (calls <= 2) throw new Error('Execution context was destroyed, most likely because of a navigation');
+      return OK_HTML;
+    },
+  };
+  const result = await waitForChallengeToClear(page, MARKER_HTML, { maxWaitMs: 30000, ...clock });
+  assert.equal(result.outcome, 'passed');
+  assert.equal(calls, 3);
+});
+
+test('waitForChallengeToClear: 끝까지 마커가 남으면 timeout, 대기는 maxWaitMs 를 넘지 않는다', async () => {
+  const clock = fakeClock();
+  const page = { content: async () => MARKER_HTML };
+  const result = await waitForChallengeToClear(page, MARKER_HTML, { maxWaitMs: 5000, ...clock });
+  assert.equal(result.outcome, 'timeout');
+  assert.equal(result.waitedMs, 5000);
+});
+
+test('waitForChallengeToClear: maxWaitMs 0 이면 content() 를 다시 읽지 않고 즉시 timeout', async () => {
+  const clock = fakeClock();
+  let calls = 0;
+  const page = { content: async () => { calls += 1; return OK_HTML; } };
+  const result = await waitForChallengeToClear(page, MARKER_HTML, { maxWaitMs: 0, ...clock });
+  assert.equal(result.outcome, 'timeout');
+  assert.equal(calls, 0);
+});
+
+test('extractChallengeSnippet: title 과 태그/스크립트를 걷어낸 본문 400자', () => {
+  const { title, snippet } = extractChallengeSnippet(MARKER_HTML);
+  assert.equal(title, '잠시만요');
+  assert.equal(snippet, '에펨코리아 보안 시스템 잠깐 기다려 주세요');
+  const long = extractChallengeSnippet(`<html><body>${'가'.repeat(1000)}</body></html>`);
+  assert.equal(long.snippet.length, 400);
+});
+
+test('waitForChallengeToClear: content() 가 영원히 pending 이어도 마감 시각에 timeout 을 반환한다', async () => {
+  const page = { content: () => new Promise(() => {}) };
+  const started = Date.now();
+  const result = await waitForChallengeToClear(page, MARKER_HTML, { maxWaitMs: 120, intervalMs: 20 });
+  const elapsed = Date.now() - started;
+  assert.equal(result.outcome, 'timeout');
+  assert.equal(result.body, MARKER_HTML);
+  assert.ok(elapsed >= 100 && elapsed < 1000, `elapsed=${elapsed}`);
+});
+
+test('raceWithDeadline: 마감 초과 시 DeadlineExceededError, 진 promise 의 늦은 reject 는 unhandled 가 아니다', async () => {
+  let rejectLate;
+  const late = new Promise((_, reject) => { rejectLate = reject; });
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    await assert.rejects(raceWithDeadline(late, 30, 'x'), DeadlineExceededError);
+    rejectLate(new Error('late'));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('raceWithDeadline: 제때 끝나면 값을 돌려주고 타이머를 남기지 않는다', async () => {
+  assert.equal(await raceWithDeadline(Promise.resolve(7), 60_000, 'x'), 7);
+  await assert.rejects(raceWithDeadline(Promise.reject(new Error('e')), 60_000, 'x'), /e/);
 });

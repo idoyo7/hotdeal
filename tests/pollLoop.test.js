@@ -9,6 +9,7 @@ import {
   loadStateStoreSafely,
   runOnceFailed,
   computeNextWaitMs,
+  selectPollPhase,
 } from '../dist/entrypoints/pollLoop.js';
 
 const captureLog = async (run) => {
@@ -229,4 +230,76 @@ test('runPollAttempt: AntiBotBlockedError 는 차단 상태로 기록된다', as
   assert.equal(result.lastFailureBlocked, true);
   assert.equal(result.consecutiveBlocked, 1);
   assert.equal(result.consecutiveFailures, 1);
+});
+
+test('nextPollLoopStateOnSuccess(partial): 실패 카운트는 0, consecutiveBlocked 는 증가, 쿨다운이 걸린다', () => {
+  let state = { consecutiveFailures: 0 };
+  const waits = [];
+  for (let i = 0; i < 3; i += 1) {
+    const r = nextPollLoopStateOnSuccess(state, true);
+    state = r.state;
+    assert.equal(r.readinessChanged, false);
+    assert.equal(state.consecutiveFailures, 0);
+    assert.equal(state.lastFailureBlocked, true);
+    waits.push(computeNextWaitMs(state, waitConfig));
+  }
+  assert.equal(state.consecutiveBlocked, 3);
+  assert.deepEqual(waits, [600_000, 1_200_000, 2_400_000]);
+});
+
+test('nextPollLoopStateOnSuccess(partial): 실패가 쌓여 있었다면 readiness 복구를 알린다', () => {
+  const r = nextPollLoopStateOnSuccess({ consecutiveFailures: 5, consecutiveBlocked: 5, lastFailureBlocked: true }, true);
+  assert.equal(r.readinessChanged, true);
+  assert.equal(r.state.consecutiveFailures, 0);
+  assert.equal(r.state.consecutiveBlocked, 6);
+});
+
+test('runPollAttempt: blocked:true 를 반환하면 부분 성공으로 처리하고 outcome=partial', async () => {
+  const outcomes = [];
+  const readiness = [];
+  const state = await runPollAttempt(
+    async () => ({ blocked: true }),
+    { consecutiveFailures: 5, consecutiveBlocked: 2, lastFailureBlocked: true },
+    (r) => readiness.push(r),
+    (o) => outcomes.push(o)
+  );
+  assert.deepEqual(outcomes, ['partial']);
+  assert.deepEqual(readiness, [true]);
+  assert.equal(state.consecutiveFailures, 0);
+  assert.equal(state.consecutiveBlocked, 3);
+});
+
+test('runPollAttempt: outcome 은 success / blocked / failed 로 보고된다', async () => {
+  const { AntiBotBlockedError } = await import('../dist/monitor.js');
+  const outcomes = [];
+  const rec = (o) => outcomes.push(o);
+  await runPollAttempt(async () => {}, { consecutiveFailures: 0 }, () => {}, rec);
+  await captureLog(async () => {
+    await runPollAttempt(async () => { throw new AntiBotBlockedError('x'); }, { consecutiveFailures: 0 }, () => {}, rec);
+    await runPollAttempt(async () => { throw new Error('boom'); }, { consecutiveFailures: 0 }, () => {}, rec);
+  });
+  assert.deepEqual(outcomes, ['success', 'blocked', 'failed']);
+});
+
+test('selectPollPhase: 차단 실패 뒤 재시도는 steady, 비차단 실패는 startup 유지', () => {
+  assert.equal(selectPollPhase(true, undefined), 'startup');
+  assert.equal(selectPollPhase(true, false), 'startup');
+  assert.equal(selectPollPhase(true, true), 'steady');
+  assert.equal(selectPollPhase(false, undefined), 'steady');
+  assert.equal(selectPollPhase(false, true), 'steady');
+});
+
+test('runPollAttempt: cancelled 는 상태·readiness·outcome 을 건드리지 않는다', async () => {
+  const outcomes = [];
+  const readiness = [];
+  const before = { consecutiveFailures: 5, consecutiveBlocked: 2, lastFailureBlocked: true };
+  const state = await runPollAttempt(
+    async () => ({ cancelled: true }),
+    before,
+    (r) => readiness.push(r),
+    (o) => outcomes.push(o)
+  );
+  assert.equal(state, before);
+  assert.deepEqual(outcomes, []);
+  assert.deepEqual(readiness, []);
 });

@@ -7,8 +7,13 @@ import type { AppConfig } from '../config.js';
 import type { StateStore } from '../state/types.js';
 import { sendAlerts, type DeliveryResult } from '../notifier.js';
 import { logger, compact } from '../logger.js';
+import { metrics } from '../metrics.js';
 
 export type PollCycleResult = {
+  /** 수집한 글 수(키워드 매칭 전) */
+  fetchedCount: number;
+  /** 차단으로 보드 순회가 중단된 부분 성공 사이클인지 */
+  blocked: boolean;
   candidateCount: number;
   freshCount: number;
   notifiedPostCount: number;
@@ -50,7 +55,8 @@ export const pollOnce = async (
       }
     : config;
 
-  const posts = await fetchLatestPosts(fetchConfig);
+  const { posts, blocked } = await fetchLatestPosts(fetchConfig);
+  metrics.inc('hotdeal_posts_fetched_total', {}, posts.length);
   const candidates =
     config.keywords.length > 0
       ? findMatchingPosts(posts, config.keywords)
@@ -148,6 +154,8 @@ export const pollOnce = async (
 
   if (fresh.length === 0) {
     return {
+      fetchedCount: posts.length,
+      blocked,
       candidateCount: candidates.length,
       freshCount: 0,
       notifiedPostCount,
@@ -274,7 +282,14 @@ export const pollOnce = async (
     await store.save();
   }
 
+  if (!isDryRun) {
+    metrics.inc('hotdeal_alerts_total', { result: 'sent' }, notifiedPostCount);
+    metrics.inc('hotdeal_alerts_total', { result: 'failed' }, failedPostCount);
+  }
+
   return {
+    fetchedCount: posts.length,
+    blocked,
     candidateCount: candidates.length,
     freshCount: fresh.length,
     notifiedPostCount,

@@ -13,6 +13,8 @@ type LeaderElectionOptions = {
   identity: string;
   leaseDurationSeconds: number;
   renewIntervalMs: number;
+  /** 리더십이 실제로 바뀐 시점(획득·상실·반납)에 즉시 호출된다. 예외는 삼킨다. */
+  onLeadershipChange?: (isLeader: boolean) => void;
 };
 
 const wait = (ms: number): Promise<void> =>
@@ -95,6 +97,8 @@ export class LeaderElector {
 
   private readonly renewIntervalMs: number;
 
+  private readonly onLeadershipChange?: (isLeader: boolean) => void;
+
   private api?: KubernetesObjectApi;
 
   private stopped = false;
@@ -116,6 +120,7 @@ export class LeaderElector {
     this.identity = options.identity;
     this.leaseDurationSeconds = Math.max(5, options.leaseDurationSeconds);
     this.renewIntervalMs = Math.max(1_000, options.renewIntervalMs);
+    this.onLeadershipChange = options.onLeadershipChange;
   }
 
   async start(): Promise<void> {
@@ -466,6 +471,17 @@ export class LeaderElector {
       this.observedLeader = this.identity;
     }
 
+    const changed = this.leader !== isLeader;
     this.leader = isLeader;
+    if (changed) {
+      try {
+        this.onLeadershipChange?.(isLeader);
+      } catch (error: unknown) {
+        logger.warn('leadership change callback failed', {
+          event: 'leaderElection.callback.failed',
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
   }
 }

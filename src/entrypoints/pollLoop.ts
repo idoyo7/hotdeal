@@ -18,8 +18,22 @@ export type PollLoopState = {
 export const MAX_CONSECUTIVE_POLL_FAILURES = 5;
 
 export const nextPollLoopStateOnSuccess = (
-  state: PollLoopState
+  state: PollLoopState,
+  partialBlocked = false
 ): { state: PollLoopState; readinessChanged: boolean } => {
+  // 부분 성공(차단으로 중단됐지만 글을 받아 알림까지 처리): 실패 카운트는 0 으로 되돌려
+  // readiness 에 영향을 주지 않되, consecutiveBlocked 는 올려 쿨다운이 지수로 늘게 한다.
+  if (partialBlocked) {
+    return {
+      state: {
+        consecutiveFailures: 0,
+        lastFailureBlocked: true,
+        consecutiveBlocked: (state.consecutiveBlocked ?? 0) + 1,
+      },
+      readinessChanged: state.consecutiveFailures > 0,
+    };
+  }
+
   if (state.consecutiveFailures === 0) {
     return {
       state: state.consecutiveBlocked || state.lastFailureBlocked
@@ -78,23 +92,44 @@ export const computeNextWaitMs = (
   return config.requestIntervalMs + Math.floor(random() * jitter);
 };
 
+export type PollAttemptOutcome = 'success' | 'partial' | 'blocked' | 'failed';
+
+/**
+ * 폴 옵션 선택. startup(백필) 옵션은 첫 성공 전까지 쓰되, 직전 시도가 차단으로
+ * 실패했다면 steady 옵션으로 요청량을 줄인다 — 차단은 요청량이 많을 때 3~4번째
+ * 연속 요청에서 주로 걸리므로 startup 으로 재시도하면 악순환이 된다.
+ * 비차단 실패(네트워크 오류 등)는 백필이 결국 성공해야 하므로 startup 을 유지한다.
+ */
+export const selectPollPhase = (
+  firstRun: boolean,
+  lastFailureBlocked: boolean | undefined
+): 'startup' | 'steady' => (firstRun && !lastFailureBlocked ? 'startup' : 'steady');
+
 export const runPollAttempt = async (
-  attempt: () => Promise<void>,
+  /** cancelled: 폴을 실행하지 않고 반환(리더 대기 중 shutdown 등) — 성공/실패 어느 쪽으로도 집계하지 않는다. */
+  attempt: () => Promise<void | { blocked?: boolean; cancelled?: boolean }>,
   state: PollLoopState,
-  markReady: (ready: boolean) => void
+  markReady: (ready: boolean) => void,
+  onOutcome?: (outcome: PollAttemptOutcome) => void
 ): Promise<PollLoopState> => {
   try {
-    await attempt();
+    const outcome = await attempt();
+    if (outcome?.cancelled === true) {
+      return state;
+    }
+    const partialBlocked = outcome?.blocked === true;
 
-    const result = nextPollLoopStateOnSuccess(state);
+    const result = nextPollLoopStateOnSuccess(state, partialBlocked);
     if (result.readinessChanged) {
       markReady(true);
     }
+    onOutcome?.(partialBlocked ? 'partial' : 'success');
     return result.state;
   } catch (error: unknown) {
     const reason = error instanceof Error ? error.message : String(error);
     const blocked = error instanceof AntiBotBlockedError;
     const result = nextPollLoopStateOnFailure(state, MAX_CONSECUTIVE_POLL_FAILURES, blocked);
+    onOutcome?.(blocked ? 'blocked' : 'failed');
 
     logger.error('poll cycle failed', error, {
       event: 'monitor.poll.failed',

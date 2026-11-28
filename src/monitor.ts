@@ -3,11 +3,24 @@ import type { Browser } from 'playwright-core';
 import { AppConfig } from './config.js';
 import { HotdealPost } from './types.js';
 import { logger } from './logger.js';
+import { metrics } from './metrics.js';
 
 let sharedBrowser: Browser | undefined;
 let sharedBrowserConfig: string | undefined;
 let sharedBrowserCreatedAt = 0;
 const BROWSER_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24시간마다 브라우저 재생성
+
+// 챌린지 통과 쿠키 보관소. 요청마다 새 컨텍스트를 쓰므로(격리·메모리 누수 방지) 성공한
+// 요청의 쿠키를 여기 두었다가 다음 newContext 에 addCookies 로 넣는다.
+// UA별로 따로 보관한다: userAgents 가 요청마다 순환하는데 Akamai 류 쿠키(ak_bmsc 등)는
+// 발급 시점의 UA/핑거프린트에 묶일 수 있어, 섞으면 오히려 불일치로 의심받을 수 있다.
+// 브라우저가 내려갈 때(만료·disconnected·설정 변경·close)는 같이 비운다 — 새 브라우저는
+// 새 세션으로 시작하는 게 일관되고, 챌린지를 다시 만나도 대기로 통과한다.
+type StoredCookie = Parameters<Awaited<ReturnType<Browser['newContext']>>['addCookies']>[0][number];
+const cookieJar = new Map<string, StoredCookie[]>();
+export const clearCookieJar = (): void => {
+  cookieJar.clear();
+};
 
 const getBrowserConfigKey = (config: AppConfig): string =>
   JSON.stringify({
@@ -28,6 +41,7 @@ const getSharedBrowser = async (config: AppConfig): Promise<Browser> => {
     await sharedBrowser.close().catch(() => {});
     sharedBrowser = undefined;
   }
+  clearCookieJar();
 
   const mod = await import('playwright-core');
   const chromium = mod.chromium;
@@ -61,16 +75,69 @@ const getSharedBrowser = async (config: AppConfig): Promise<Browser> => {
   sharedBrowserConfig = key;
   sharedBrowserCreatedAt = Date.now();
 
-  sharedBrowser.on('disconnected', () => {
+  const launched = sharedBrowser;
+  launched.on('disconnected', () => {
+    // 이미 버려진 옛 브라우저의 늦은 disconnected 가 새 브라우저 참조를 지우지 않게 한다.
+    if (sharedBrowser !== launched) {
+      return;
+    }
     sharedBrowser = undefined;
     sharedBrowserConfig = undefined;
     sharedBrowserCreatedAt = 0;
+    clearCookieJar();
   });
 
-  return sharedBrowser;
+  return launched;
+};
+
+/**
+ * 응답 없는 브라우저를 버린다: 참조를 즉시 비워 다음 요청이 새로 만들게 하고,
+ * 쿠키 캐시도 비운다. close 는 기다리지 않고(멈출 수 있음) 실패는 무시한다.
+ */
+const discardSharedBrowser = (): void => {
+  const browser = sharedBrowser;
+  sharedBrowser = undefined;
+  sharedBrowserConfig = undefined;
+  sharedBrowserCreatedAt = 0;
+  clearCookieJar();
+  if (browser) {
+    void browser.close().catch(() => {});
+  }
+};
+
+export class DeadlineExceededError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DeadlineExceededError';
+  }
+}
+
+/**
+ * promise 를 ms 안에 끝나지 않으면 DeadlineExceededError 로 끊는다. 타이머는 항상 정리하고,
+ * 진 쪽 promise 의 늦은 reject 가 unhandled rejection 이 되지 않게 noop catch 를 붙인다.
+ */
+export const raceWithDeadline = <T>(promise: Promise<T>, ms: number, label: string): Promise<T> => {
+  promise.catch(() => {});
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new DeadlineExceededError(`${label} exceeded ${Math.max(0, Math.round(ms))}ms`)),
+      Math.max(0, ms)
+    );
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
 };
 
 export const closeSharedBrowser = async (): Promise<void> => {
+  clearCookieJar();
   if (sharedBrowser) {
     await sharedBrowser.close().catch(() => {});
     sharedBrowser = undefined;
@@ -551,11 +618,121 @@ const fetchCandidateByHttp = async (
   }
 };
 
+const CHALLENGE_POLL_INTERVAL_MS = 2000;
+const CHALLENGE_SNIPPET_LENGTH = 400;
+
+/** 챌린지 페이지 진단용: <title> 과 태그를 걷어낸 본문 앞부분. */
+export const extractChallengeSnippet = (html: string): { title: string; snippet: string } => {
+  try {
+    const $ = load(html);
+    const title = $('title').first().text().replace(/\s+/g, ' ').trim();
+    $('script, style, noscript').remove();
+    const snippet = $('body').text().replace(/\s+/g, ' ').trim().slice(0, CHALLENGE_SNIPPET_LENGTH);
+    return { title, snippet };
+  } catch {
+    return { title: '', snippet: '' };
+  }
+};
+
+export type ChallengeWaitResult = {
+  body: string;
+  outcome: 'passed' | 'timeout';
+  waitedMs: number;
+};
+
+/**
+ * 마커가 보이는 페이지를 열어둔 채 maxWaitMs 까지 intervalMs 간격으로 content() 를
+ * 다시 읽어 마커가 사라지는지 본다(대기 페이지가 스스로 새로고침/리다이렉트하는 경우).
+ * 네비게이션 중 content() 가 던지는 예외는 삼키고 계속 폴링한다.
+ * sleep/now 는 테스트용 주입점.
+ */
+export const waitForChallengeToClear = async (
+  page: { content(): Promise<string> },
+  initialBody: string,
+  options: {
+    maxWaitMs: number;
+    intervalMs?: number;
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+  }
+): Promise<ChallengeWaitResult> => {
+  const intervalMs = options.intervalMs ?? CHALLENGE_POLL_INTERVAL_MS;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const now = options.now ?? Date.now;
+  const startedAt = now();
+  let body = initialBody;
+
+  while (now() - startedAt < options.maxWaitMs) {
+    await sleep(Math.min(intervalMs, Math.max(0, options.maxWaitMs - (now() - startedAt))));
+    const remainingMs = options.maxWaitMs - (now() - startedAt);
+    if (remainingMs <= 0) {
+      break;
+    }
+    try {
+      // page.content() 는 Playwright 쪽 타임아웃이 없어 멈출 수 있다 — 남은 대기 시간으로 끊는다.
+      body = await raceWithDeadline(page.content(), remainingMs, 'page.content');
+    } catch (error) {
+      if (error instanceof DeadlineExceededError) {
+        break;
+      }
+      continue;
+    }
+    if (findBlockMarker(body) === undefined) {
+      return { body, outcome: 'passed', waitedMs: now() - startedAt };
+    }
+  }
+
+  return { body, outcome: 'timeout', waitedMs: now() - startedAt };
+};
+
+// 컨텍스트 정리·쿠키 읽기처럼 Playwright 가 타임아웃을 주지 않는 호출의 개별 상한.
+const PLAYWRIGHT_CLEANUP_TIMEOUT_MS = 5000;
+// 한 번의 시도 전체 마감 = 네비게이션 + 로드 후 대기 + 챌린지 대기 + 이 여유(브라우저 기동·쿠키·정리).
+const PLAYWRIGHT_ATTEMPT_SLACK_MS = 20_000;
+
+type PlaywrightFetchResult = { body?: string; note: string; blocked: boolean };
+
+/**
+ * 시도 전체가 유한 시간 안에 끝나도록 감싼다. 마감을 넘기면 브라우저가 멈춘 것으로 보고
+ * 공유 브라우저와 쿠키 캐시를 버린 뒤 blocked 로 돌려준다(리더 Lease 는 폴 루프가 멈춰도
+ * 계속 갱신되므로, 여기서 끝내지 못하면 아무도 승계하지 못한다).
+ */
 const fetchCandidateByPlaywright = async (
   candidateUrl: string,
   userAgent: string,
   config: AppConfig
-): Promise<{ body?: string; note: string; blocked: boolean }> => {
+): Promise<PlaywrightFetchResult> => {
+  const budgetMs =
+    config.playwrightNavigationTimeoutMs +
+    Math.max(0, config.playwrightWaitAfterLoadMs ?? 0) +
+    Math.max(0, config.playwrightChallengeWaitMs ?? 0) +
+    PLAYWRIGHT_ATTEMPT_SLACK_MS;
+  try {
+    return await raceWithDeadline(
+      fetchCandidateByPlaywrightUnbounded(candidateUrl, userAgent, config),
+      budgetMs,
+      'playwright attempt'
+    );
+  } catch (error) {
+    if (!(error instanceof DeadlineExceededError)) {
+      const message = error instanceof Error ? error.message : '알 수 없는 오류';
+      return { note: `playwright request error: ${message}`, blocked: false };
+    }
+    discardSharedBrowser();
+    logger.warn('playwright attempt exceeded deadline; browser discarded', {
+      event: 'monitor.fetch.deadline',
+      url: candidateUrl,
+      budgetMs,
+    });
+    return { note: 'playwright attempt exceeded deadline', blocked: true };
+  }
+};
+
+const fetchCandidateByPlaywrightUnbounded = async (
+  candidateUrl: string,
+  userAgent: string,
+  config: AppConfig
+): Promise<PlaywrightFetchResult> => {
   let context: Awaited<ReturnType<Browser['newContext']>> | undefined;
 
   try {
@@ -570,6 +747,12 @@ const fetchCandidateByPlaywright = async (
         'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.5',
       },
     });
+
+    const persistCookies = config.playwrightPersistCookies !== false;
+    const storedCookies = persistCookies ? cookieJar.get(userAgent) : undefined;
+    if (storedCookies && storedCookies.length > 0) {
+      await context.addCookies(storedCookies).catch(() => {});
+    }
 
     await context.route('**/*', (route) => {
       const type = route.request().resourceType();
@@ -591,11 +774,47 @@ const fetchCandidateByPlaywright = async (
       await page.waitForTimeout(config.playwrightWaitAfterLoadMs);
     }
 
-    const body = await page.content();
-    await context.close();
-    context = undefined;
+    let body = await raceWithDeadline(
+      page.content(),
+      config.playwrightNavigationTimeoutMs,
+      'page.content'
+    );
 
-    const marker = findBlockMarker(body);
+    let marker = findBlockMarker(body);
+    const challengeWaitMs = config.playwrightChallengeWaitMs ?? 0;
+    if (marker !== undefined && challengeWaitMs > 0) {
+      const detectedMarker = marker;
+      const { title, snippet } = extractChallengeSnippet(body);
+      const waited = await waitForChallengeToClear(page, body, { maxWaitMs: challengeWaitMs });
+      body = waited.body;
+      marker = findBlockMarker(body);
+      metrics.inc('hotdeal_challenge_total', { outcome: waited.outcome });
+      logger.warn('anti-bot challenge encountered', {
+        event: 'monitor.fetch.challenge',
+        url: candidateUrl,
+        marker: detectedMarker,
+        outcome: waited.outcome,
+        waitedMs: waited.waitedMs,
+        title,
+        snippet,
+      });
+    }
+
+    if (marker === undefined && persistCookies) {
+      try {
+        const cookies = await raceWithDeadline(
+          context.cookies(),
+          PLAYWRIGHT_CLEANUP_TIMEOUT_MS,
+          'context.cookies'
+        );
+        if (cookies.length > 0) {
+          cookieJar.set(userAgent, cookies);
+        }
+      } catch {
+        // 쿠키 보관 실패는 요청 결과에 영향 없음
+      }
+    }
+
     if (marker !== undefined) {
       logger.warn('anti-bot block detected', {
         event: 'monitor.fetch.blocked',
@@ -614,6 +833,10 @@ const fetchCandidateByPlaywright = async (
       blocked: false,
     };
   } catch (error) {
+    if (error instanceof DeadlineExceededError) {
+      discardSharedBrowser();
+      return { note: `playwright ${error.message}`, blocked: true };
+    }
     const message = error instanceof Error ? error.message : '알 수 없는 오류';
     return {
       note: `playwright request error: ${message}`,
@@ -621,7 +844,12 @@ const fetchCandidateByPlaywright = async (
     };
   } finally {
     if (context) {
-      await context.close().catch(() => {});
+      try {
+        await raceWithDeadline(context.close(), PLAYWRIGHT_CLEANUP_TIMEOUT_MS, 'context.close');
+      } catch {
+        // close 가 멈췄거나 실패 — 컨텍스트가 남아 새는 걸 막으려 브라우저째 버린다.
+        discardSharedBrowser();
+      }
     }
   }
 };
@@ -1037,7 +1265,13 @@ const roundRobinMerge = (boardPosts: HotdealPost[][], limit: number): HotdealPos
   return merged;
 };
 
-export const fetchLatestPosts = async (config: AppConfig): Promise<HotdealPost[]> => {
+export type FetchLatestResult = {
+  posts: HotdealPost[];
+  /** 안티봇 차단으로 보드 순회가 중단됐는지. true 여도 posts 는 중단 전까지 받은 글(1건 이상)이다. */
+  blocked: boolean;
+};
+
+export const fetchLatestPosts = async (config: AppConfig): Promise<FetchLatestResult> => {
   const allAttempts: string[] = [];
   const boardPosts: HotdealPost[][] = [];
   const seen = new Set<string>();
@@ -1046,6 +1280,7 @@ export const fetchLatestPosts = async (config: AppConfig): Promise<HotdealPost[]
   const boardCount = config.boardUrls.length;
   let totalFetched = 0;
   const pacer: RequestPacer = { requestCount: 0 };
+  let abortedByBlock = false;
 
   // 각 boardUrl은 독립적인 크롤링 소스 — 전부 순회
   for (let index = 0; index < boardCount; index += 1) {
@@ -1079,12 +1314,19 @@ export const fetchLatestPosts = async (config: AppConfig): Promise<HotdealPost[]
         event: 'monitor.fetch.aborted',
         url: boardUrl,
         requestCount: pacer.requestCount,
+        collectedBeforeAbort: totalFetched,
       });
-      const summary = allAttempts.slice(-6).join(' | ');
-      throw new AntiBotBlockedError(
-        `Anti-bot block detected; aborted after ${pacer.requestCount} requests. Attempts: ${summary}`
-      );
+      abortedByBlock = true;
+      break;
     }
+  }
+
+  // 차단으로 중단됐어도 이미 받은 글이 있으면 버리지 않는다(부분 성공).
+  if (abortedByBlock && totalFetched === 0) {
+    const summary = allAttempts.slice(-6).join(' | ');
+    throw new AntiBotBlockedError(
+      `Anti-bot block detected; aborted after ${pacer.requestCount} requests. Attempts: ${summary}`
+    );
   }
 
   if (totalFetched === 0) {
@@ -1104,7 +1346,7 @@ export const fetchLatestPosts = async (config: AppConfig): Promise<HotdealPost[]
     });
   }
 
-  return titled;
+  return { posts: titled, blocked: abortedByBlock };
 };
 
 export const findMatchingPosts = (posts: HotdealPost[], keywords: string[]): HotdealPost[] => {
