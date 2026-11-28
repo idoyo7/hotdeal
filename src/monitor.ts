@@ -208,7 +208,25 @@ const isLikelyPostUrl = (url: string): boolean => {
     return false;
   }
 
-  const lower = url.toLowerCase();
+  // 카테고리 보드의 글 링크는 쿼리에 category=<숫자> 필터가 붙는다. 그 파라미터만 토큰 검사에서 뺀다.
+  // act= 가 붙은 링크는 글 열람이 아니라 동작(글쓰기·로그인 등) 링크라 거부한다.
+  let target = url;
+  try {
+    const parsed = new URL(url);
+    if (parsed.searchParams.has('act')) {
+      return false;
+    }
+    for (const [name, value] of [...parsed.searchParams.entries()]) {
+      if (name.toLowerCase() === 'category' && /^\d+$/.test(value)) {
+        parsed.searchParams.delete(name, value);
+      }
+    }
+    target = parsed.toString();
+  } catch {
+    // URL 파싱 실패 시 원문 그대로 검사한다.
+  }
+
+  const lower = target.toLowerCase();
   const blocked = ['login', 'member', 'search', 'logout', 'mypage', 'tag', 'category'];
   if (blocked.some((token) => lower.includes(token))) {
     return false;

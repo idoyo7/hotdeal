@@ -695,6 +695,46 @@ test('fetchLatestPosts does not drop posts when total collected already fits und
   }
 });
 
+// 카테고리 보드의 글 링크는 쿼리에 category= 가 들어 있다. 예전에는 정규화 전 URL 에
+// 'category' 토큰 검사를 적용해 글을 전부 버리고 사이드 링크만 돌려줬다.
+test('fetchLatestPosts parses category board posts whose hrefs carry category= and ignores tab links', async () => {
+  const originalFetch = globalThis.fetch;
+  const boardUrl = 'https://www.fmkorea.com/index.php?mid=hotdeal&category=1196844726&listStyle=webzine';
+  const items = [];
+  for (let i = 0; i < 5; i += 1) {
+    items.push(
+      `<li class="li"><h3 class="title"><a href="/index.php?mid=hotdeal&category=1196844726&listStyle=webzine&document_srl=${9500000 + i}">먹거리 특가 ${i}</a></h3></li>`
+    );
+  }
+  const html = `<html><body>
+    <ul class="tabs"><li><a href="/index.php?mid=hotdeal&category=1196844901&listStyle=webzine">카테고리 탭</a></li></ul>
+    <table><tr><td class="title"><a href="/index.php?mid=hotdeal&category=1196844726&listStyle=webzine&document_srl=9400000">공지 안내글</a></td></tr></table>
+    <a href="/index.php?mid=hotdeal&act=dispMemberLoginForm&category=1196844726&document_srl=9300000">로그인 링크</a>
+    <a href="/index.php?mid=hotdeal&act=dispBoardWrite&category=1196844726&document_srl=9200000">글쓰기 액션</a>
+    <a href="/index.php?mid=hotdeal&category=1&category=2&document_srl=9100000">카테고리 두 번 글</a>
+    <a href="/1598251840">카테고리 없는 사이드 링크</a>
+    <ul>${items.join('\n')}</ul></body></html>`;
+  globalThis.fetch = async () => new Response(html, { status: 200 });
+
+  try {
+    const config = baseTestConfig([boardUrl]);
+    const { posts } = await fetchLatestPosts(config);
+    const ids = posts.map((post) => post.id).sort();
+    assert.deepEqual(
+      ids,
+      ['fmkorea-post:9400000', 'fmkorea-post:9100000', 'fmkorea-post:1598251840', ...[0, 1, 2, 3, 4].map((i) => `fmkorea-post:${9500000 + i}`)].sort()
+    );
+    for (const post of posts) {
+      assert.strictEqual(post.link, `https://www.fmkorea.com/${post.id.split(':')[1]}`);
+    }
+    assert.ok(!posts.some((post) => post.title.includes('카테고리 탭')));
+    assert.ok(!posts.some((post) => post.title.includes('로그인')));
+    assert.ok(!posts.some((post) => post.id === 'fmkorea-post:9200000'), 'act= 액션 링크는 글이 아니다');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('collectUrlCandidates: ddosCheckOnly 후보 토글', () => {
   const url = 'https://www.fmkorea.com/hotdeal';
   assert.equal(collectUrlCandidates(url, 1).length, 2);
