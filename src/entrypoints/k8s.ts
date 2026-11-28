@@ -3,6 +3,7 @@ import { getConfig } from '../config.js';
 import { applyNetworkFamilyPolicy, logStartupTimezone } from '../net.js';
 import { setLogLevel, logger, compact } from '../logger.js';
 import { closeSharedBrowser } from '../monitor.js';
+import { metrics, startMetricsServer } from '../metrics.js';
 import { LeaderElector } from '../leaderElection.js';
 import { createStateStore } from '../state/factory.js';
 import { pollOnce } from '../app/poll.js';
@@ -15,6 +16,7 @@ import {
   loadStateStoreSafely,
   runPollAttempt,
   runOnceFailed,
+  selectPollPhase,
   type PollLoopState,
 } from './pollLoop.js';
 
@@ -66,6 +68,11 @@ const main = async (): Promise<void> => {
   logStartupTimezone();
   let shutdownRequested = false;
 
+  // standby Pod 도 지표를 내야 하므로 리더 선출/상태 저장소 초기화보다 먼저 listen 한다.
+  metrics.set('hotdeal_is_leader', config.leaderElectionEnabled ? 0 : 1);
+  const metricsServer =
+    config.metricsPort > 0 ? await startMetricsServer(config.metricsPort) : undefined;
+
   const requestShutdown = (signal: NodeJS.Signals): void => {
     if (shutdownRequested) {
       return;
@@ -81,7 +88,20 @@ const main = async (): Promise<void> => {
   process.once('SIGTERM', () => requestShutdown('SIGTERM'));
   process.once('SIGINT', () => requestShutdown('SIGINT'));
 
+  // 리더십이 바뀌는 즉시 지표에 반영한다(폴 전후에만 갱신하면 쿨다운 중 Lease 상실을 놓친다).
+  // 리더를 잃으면 이 Pod 의 차단·실패 횟수와 다음 폴 시각도 내려, 새 리더 기준으로만 알람이 울리게 한다.
+  const onLeadershipChange = (isLeader: boolean): void => {
+    metrics.set('hotdeal_is_leader', isLeader ? 1 : 0);
+    if (!isLeader) {
+      metrics.set('hotdeal_consecutive_blocked', 0);
+      metrics.set('hotdeal_consecutive_failures', 0);
+      metrics.set('hotdeal_next_poll_timestamp_seconds', 0);
+    }
+  };
+  const isCurrentLeader = (): boolean => !config.leaderElectionEnabled || leaderElector.hasLeadership();
+
   const leaderElector = new LeaderElector({
+    onLeadershipChange,
     enabled: config.leaderElectionEnabled,
     leaseName: config.leaderElectionLeaseName,
     namespace: config.leaderElectionNamespace,
@@ -164,14 +184,16 @@ const main = async (): Promise<void> => {
           if (config.leaderElectionEnabled) {
             await leaderElector.waitForLeadership(() => shutdownRequested);
             if (shutdownRequested) {
-              return;
+              return { cancelled: true };
             }
           }
 
-          const maxPagesPerPoll = firstRun
+          const phase = selectPollPhase(firstRun, pollLoopState.lastFailureBlocked);
+          const useStartup = phase === 'startup';
+          const maxPagesPerPoll = useStartup
             ? Math.max(1, config.startupMaxPagesPerPoll)
             : Math.max(1, config.maxPagesPerPoll);
-          const maxItemsPerPoll = firstRun
+          const maxItemsPerPoll = useStartup
             ? Math.max(1, config.startupMaxItemsPerPoll)
             : Math.max(1, config.maxItemsPerPoll);
 
@@ -185,7 +207,7 @@ const main = async (): Promise<void> => {
           if (pollOptionsKey !== lastPollOptionsKey) {
             logger.info({
               event: 'monitor.poll.options',
-              phase: lastPollOptionsKey === undefined ? 'startup' : 'steady',
+              phase,
               options: pollOptions,
             });
             lastPollOptionsKey = pollOptionsKey;
@@ -196,7 +218,9 @@ const main = async (): Promise<void> => {
             maxPagesPerPoll,
             maxItemsPerPoll,
           });
-          // 성공한 뒤에만 false — 실패 재시도는 startup 페이지 수를 다시 쓴다(백필이 결국 성공해야 하므로 의도된 동작).
+          // 사이클이 끝까지 돌아야(부분 성공 포함) false. 비차단 실패의 재시도는 startup 페이지 수를
+          // 다시 쓴다(백필이 결국 성공해야 하므로 의도된 동작). 차단 실패 뒤 재시도는
+          // selectPollPhase 가 steady 로 돌려 요청량을 줄인다.
           firstRun = false;
 
           logger.info({
@@ -210,12 +234,26 @@ const main = async (): Promise<void> => {
               skippedAlreadyProcessed: cycleResult.skippedAlreadyProcessedCount,
               stateCheckFailed: cycleResult.stateCheckFailedCount,
             }),
+            ...(cycleResult.blocked ? { partial: true } : {}),
             durationMs: Date.now() - cycleStartedAt,
           });
+
+          return { blocked: cycleResult.blocked };
         },
         pollLoopState,
-        setReadinessMarker
+        setReadinessMarker,
+        (outcome) => {
+          metrics.inc('hotdeal_poll_total', { result: outcome });
+          if (outcome === 'success' || outcome === 'partial') {
+            metrics.set('hotdeal_last_success_timestamp_seconds', metrics.nowSeconds());
+          }
+        }
       );
+      // 사이클 도중 Lease 를 잃었다면 되살리지 않는다 — 현재 리더만 이 값들을 낸다.
+      if (isCurrentLeader()) {
+        metrics.set('hotdeal_consecutive_failures', pollLoopState.consecutiveFailures);
+        metrics.set('hotdeal_consecutive_blocked', pollLoopState.consecutiveBlocked ?? 0);
+      }
 
       if (shutdownRequested) {
         break;
@@ -235,6 +273,9 @@ const main = async (): Promise<void> => {
           consecutiveBlocked: pollLoopState.consecutiveBlocked,
         });
       }
+      if (isCurrentLeader()) {
+        metrics.set('hotdeal_next_poll_timestamp_seconds', metrics.nowSeconds() + Math.ceil(waitMs / 1000));
+      }
       await waitUntilNextPollOrShutdown(waitMs, () => shutdownRequested);
     }
   } finally {
@@ -242,6 +283,7 @@ const main = async (): Promise<void> => {
     await closeSharedBrowser();
     await leaderElector.close({ releaseLease: shutdownRequested });
     await store.close();
+    await metricsServer?.close();
   }
 };
 

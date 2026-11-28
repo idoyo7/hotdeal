@@ -119,3 +119,31 @@ test('pollOnce claims are released on unclaim for retry', async () => {
   await store.unclaim('post-1');
   assert.strictEqual(await store.claim('post-1'), true);
 });
+
+test('pollOnce: 차단 부분 성공이면 blocked:true 로 알림 처리까지 하고, 메트릭을 올린다', async () => {
+  const { metrics } = await import('../dist/metrics.js');
+  metrics.reset();
+  const html = '<html><body><a href="https://www.fmkorea.com/12345">삼다수 특가 이벤트</a></body></html>';
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) =>
+    String(url).includes('mid=secured')
+      ? new Response('<html><body>에펨코리아 보안 시스템</body></html>', { status: 200 })
+      : new Response(html, { status: 200 });
+  try {
+    const config = makeConfig({
+      boardUrls: ['https://www.fmkorea.com/index.php?mid=ok', 'https://www.fmkorea.com/index.php?mid=secured'],
+      abortOnBlock: true,
+      boardMirrorFallback: false,
+      ddosCheckCandidate: false,
+    });
+    const result = await pollOnce(config, createMockStore());
+    assert.strictEqual(result.blocked, true);
+    assert.strictEqual(result.fetchedCount, 1);
+    assert.strictEqual(result.freshCount, 1);
+    assert.strictEqual(metrics.get('hotdeal_posts_fetched_total'), 1);
+    // dry-run 은 alerts_total 에 세지 않는다
+    assert.strictEqual(metrics.get('hotdeal_alerts_total', { result: 'sent' }), 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

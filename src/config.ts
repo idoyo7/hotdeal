@@ -96,6 +96,9 @@ export type MonitoringConfig = {
   playwrightHeadless: boolean;
   playwrightNavigationTimeoutMs: number;
   playwrightWaitAfterLoadMs: number;
+  playwrightChallengeWaitMs: number;
+  playwrightPersistCookies: boolean;
+  metricsPort: number;
   postSelector?: string;
   linkSelector?: string;
   titleSelector?: string;
@@ -301,6 +304,11 @@ export const getConfig = () => {
   const playwrightHeadless = toBoolean(getEnv('PLAYWRIGHT_HEADLESS'), true);
   const playwrightNavigationTimeoutMs = toInt(getEnv('PLAYWRIGHT_NAV_TIMEOUT_MS'), requestTimeoutMs);
   const playwrightWaitAfterLoadMs = toInt(getEnv('PLAYWRIGHT_WAIT_AFTER_LOAD_MS'), 900);
+  // 대기형 챌린지("잠깐 기다리세요") 통과를 기다리는 최대 시간. 0이면 기다리지 않고 즉시 blocked.
+  const playwrightChallengeWaitMs = Math.max(0, toInt(getEnv('PLAYWRIGHT_CHALLENGE_WAIT_MS'), 30_000));
+  const playwrightPersistCookies = toBoolean(getEnv('PLAYWRIGHT_PERSIST_COOKIES'), true);
+  // Prometheus /metrics 포트. 0이면 서버를 띄우지 않는다(k8s 엔트리포인트에서만 사용).
+  const metricsPort = Math.max(0, toInt(getEnv('METRICS_PORT'), 9464));
   const postSelector = getEnv('POST_SELECTOR');
   const linkSelector = getEnv('LINK_SELECTOR');
   const titleSelector = getEnv('TITLE_SELECTOR');
@@ -368,6 +376,9 @@ export const getConfig = () => {
     playwrightHeadless,
     playwrightNavigationTimeoutMs,
     playwrightWaitAfterLoadMs,
+    playwrightChallengeWaitMs,
+    playwrightPersistCookies,
+    metricsPort,
     postSelector,
     linkSelector,
     titleSelector,

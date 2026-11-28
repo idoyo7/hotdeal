@@ -33,6 +33,7 @@ ESM (`"type": "module"`) 프로젝트. TypeScript 소스는 `src/`, 빌드 출�
 - **`stateStore.ts`** — 중복 알림 방지. 3가지 모드: 메모리(기본), 파일(`USE_FILE_STATE`), Redis(`USE_REDIS_STATE`). Redis 모드에서 `claim()`은 `SET NX`로 원자적 잠금.
 - **`leaderElection.ts`** — Kubernetes Lease API 기반 리더 선출. 다중 Pod 환경에서 리더만 폴링 수행.
 - **`notifier.ts`** — Slack webhook, Telegram Bot API, Discord webhook 동시 전송. `DRY_RUN=true`면 로그만 출력.
+- **`metrics.ts`** — 의존성 없는 Prometheus 레지스트리와 `GET /metrics` 서버(`METRICS_PORT`, k8s 엔트리포인트에서만 기동). 메트릭 이름은 외부 알람 규칙이 참조하므로 변경 금지.
 - **`logger.ts`** — JSON 구조화 로깅. `event` 필드로 로그 종류 식별.
 - **`types.ts`** — `HotdealPost` 타입 정의 (title, link, id, publishedAt).
 

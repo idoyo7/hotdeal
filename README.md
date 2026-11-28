@@ -127,6 +127,9 @@ npm run docker:test
 | `PLAYWRIGHT_HEADLESS` | Playwright 헤드리스 모드 (`true`/`false`) |
 | `PLAYWRIGHT_NAV_TIMEOUT_MS` | Playwright 페이지 로딩 타임아웃(ms) |
 | `PLAYWRIGHT_WAIT_AFTER_LOAD_MS` | DOM 로딩 후 추가 대기(ms) |
+| `PLAYWRIGHT_CHALLENGE_WAIT_MS` | 대기형 안티봇 챌린지 통과를 기다리는 최대 시간(ms, 기본 `30000`, `0`이면 끔) |
+| `PLAYWRIGHT_PERSIST_COOKIES` | 성공한 요청의 쿠키를 UA별로 보관해 다음 요청에 재사용 (기본 `true`) |
+| `METRICS_PORT` | k8s 엔트리포인트의 Prometheus `/metrics` 포트 (기본 `9464`, `0`이면 끔) |
 | `SLACK_WEBHOOK_URL` | Slack Incoming Webhook URL |
 | `TELEGRAM_BOT_TOKEN` | Telegram Bot Token |
 | `TELEGRAM_CHAT_ID` | Telegram Chat ID |
