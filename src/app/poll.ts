@@ -14,6 +14,8 @@ export type PollCycleResult = {
   fetchedCount: number;
   /** 차단으로 보드 순회가 중단된 부분 성공 사이클인지 */
   blocked: boolean;
+  /** 브라우저 마감 초과로 보드 순회를 마치지 못한 사이클(받은 글은 처리됨) */
+  technicalAbort: boolean;
   candidateCount: number;
   freshCount: number;
   notifiedPostCount: number;
@@ -55,7 +57,7 @@ export const pollOnce = async (
       }
     : config;
 
-  const { posts, blocked } = await fetchLatestPosts(fetchConfig);
+  const { posts, blocked, technicalAbort } = await fetchLatestPosts(fetchConfig);
   metrics.inc('hotdeal_posts_fetched_total', {}, posts.length);
   const candidates =
     config.keywords.length > 0
@@ -156,6 +158,7 @@ export const pollOnce = async (
     return {
       fetchedCount: posts.length,
       blocked,
+      technicalAbort,
       candidateCount: candidates.length,
       freshCount: 0,
       notifiedPostCount,
@@ -290,6 +293,7 @@ export const pollOnce = async (
   return {
     fetchedCount: posts.length,
     blocked,
+    technicalAbort,
     candidateCount: candidates.length,
     freshCount: fresh.length,
     notifiedPostCount,

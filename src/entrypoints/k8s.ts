@@ -17,6 +17,7 @@ import {
   runPollAttempt,
   runOnceFailed,
   selectPollPhase,
+  incompleteCycleError,
   type PollLoopState,
 } from './pollLoop.js';
 
@@ -220,8 +221,11 @@ const main = async (): Promise<void> => {
           });
           // 사이클이 끝까지 돌아야(부분 성공 포함) false. 비차단 실패의 재시도는 startup 페이지 수를
           // 다시 쓴다(백필이 결국 성공해야 하므로 의도된 동작). 차단 실패 뒤 재시도는
-          // selectPollPhase 가 steady 로 돌려 요청량을 줄인다.
-          firstRun = false;
+          // selectPollPhase 가 steady 로 돌려 요청량을 줄인다. 브라우저 마감으로 순회를 못 마친
+          // 사이클(technicalAbort)도 백필이 끝난 게 아니므로 유지한다.
+          if (!cycleResult.technicalAbort) {
+            firstRun = false;
+          }
 
           logger.info({
             event: 'monitor.cycle.completed',
@@ -235,8 +239,15 @@ const main = async (): Promise<void> => {
               stateCheckFailed: cycleResult.stateCheckFailedCount,
             }),
             ...(cycleResult.blocked ? { partial: true } : {}),
+            ...(cycleResult.technicalAbort ? { technicalAbort: true } : {}),
             durationMs: Date.now() - cycleStartedAt,
           });
+
+          // 알림·claim/save 는 pollOnce 에서 끝났다. 순회 미완료면 실패로 집계(성공 시각 미갱신, 비차단 실패 +1).
+          const incomplete = incompleteCycleError(cycleResult);
+          if (incomplete) {
+            throw incomplete;
+          }
 
           return { blocked: cycleResult.blocked };
         },

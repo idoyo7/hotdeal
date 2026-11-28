@@ -147,3 +147,29 @@ test('pollOnce: 차단 부분 성공이면 blocked:true 로 알림 처리까지 
     globalThis.fetch = originalFetch;
   }
 });
+
+test('pollOnce: technicalAbort 가 결과로 전파되고 받은 글은 처리된다', async () => {
+  const { __testing } = await import('../dist/monitor.js');
+  __testing.setPlaywrightInner(async (url) =>
+    url.includes('mid=ok')
+      ? { body: '<html><body><a href="https://www.fmkorea.com/12345">삼다수 특가 이벤트</a></body></html>', note: 'ok', blocked: false }
+      : { note: 'deadline', blocked: false, deadlineExceeded: true }
+  );
+  try {
+    const config = makeConfig({
+      crawlMode: 'playwright',
+      boardUrls: ['https://www.fmkorea.com/index.php?mid=ok', 'https://www.fmkorea.com/index.php?mid=dead'],
+      boardMirrorFallback: false,
+      ddosCheckCandidate: false,
+      playwrightChallengeWaitMs: 0,
+    });
+    const store = createMockStore();
+    const result = await pollOnce(config, store);
+    assert.strictEqual(result.technicalAbort, true);
+    assert.strictEqual(result.blocked, false);
+    assert.strictEqual(result.freshCount, 1);
+    assert.ok(store._seen.has('fmkorea-post:12345'));
+  } finally {
+    __testing.setPlaywrightInner(undefined);
+  }
+});

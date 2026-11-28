@@ -13,6 +13,15 @@ export type PollLoopState = {
   lastFailureBlocked?: boolean;
   /** 연속으로 차단된 폴 횟수 (성공/비차단 실패 시 0) */
   consecutiveBlocked?: number;
+  /**
+   * 차단이 아닌 실패의 연속 횟수. readiness 판단은 이 값만 쓴다.
+   * - 비차단 실패: +1
+   * - 차단 실패: 변하지 않는다(초기화도 증가도 없음) — 차단은 브라우저/네트워크가
+   *   멀쩡한지에 대해 아무것도 알려주지 않으므로 직전까지의 비차단 실패 흐름을 끊지도 부풀리지도 않는다.
+   * - 성공·부분 성공: 0
+   * consecutiveFailures(차단 포함 전체 연속 실패, 메트릭·run-once 판정용)와는 별개다.
+   */
+  consecutiveNonBlockedFailures?: number;
 };
 
 export const MAX_CONSECUTIVE_POLL_FAILURES = 5;
@@ -30,11 +39,15 @@ export const nextPollLoopStateOnSuccess = (
         lastFailureBlocked: true,
         consecutiveBlocked: (state.consecutiveBlocked ?? 0) + 1,
       },
-      readinessChanged: state.consecutiveFailures > 0,
+      readinessChanged: (state.consecutiveNonBlockedFailures ?? 0) > 0,
     };
   }
 
-  if (state.consecutiveFailures === 0) {
+  // readiness 는 비차단 실패로만 내려가므로 복구 판단도 비차단 실패 이력만 본다
+  // (차단 실패만 있었다면 내린 적이 없어 markReady(true) 를 다시 쓸 필요가 없다).
+  const readinessChanged = (state.consecutiveNonBlockedFailures ?? 0) > 0;
+
+  if (state.consecutiveFailures === 0 && !readinessChanged) {
     return {
       state: state.consecutiveBlocked || state.lastFailureBlocked
         ? { consecutiveFailures: 0 }
@@ -43,7 +56,7 @@ export const nextPollLoopStateOnSuccess = (
     };
   }
 
-  return { state: { consecutiveFailures: 0 }, readinessChanged: true };
+  return { state: { consecutiveFailures: 0 }, readinessChanged };
 };
 
 export const nextPollLoopStateOnFailure = (
@@ -52,13 +65,19 @@ export const nextPollLoopStateOnFailure = (
   blocked = false
 ): { state: PollLoopState; shouldMarkNotReady: boolean } => {
   const consecutiveFailures = state.consecutiveFailures + 1;
+  const consecutiveNonBlockedFailures =
+    (state.consecutiveNonBlockedFailures ?? 0) + (blocked ? 0 : 1);
   return {
     state: {
       consecutiveFailures,
       lastFailureBlocked: blocked,
       consecutiveBlocked: blocked ? (state.consecutiveBlocked ?? 0) + 1 : 0,
+      consecutiveNonBlockedFailures,
     },
-    shouldMarkNotReady: consecutiveFailures >= maxConsecutiveFailures,
+    // 차단 실패는 readiness 를 내리지 않는다(Pod 는 트래픽을 받지 않고, 차단은 전용 메트릭·알람이 알린다).
+    // 이미 내려간 상태에서 차단이 오면 false 라 markReady 를 건드리지 않아 그대로 유지된다.
+    shouldMarkNotReady:
+      !blocked && consecutiveNonBlockedFailures >= maxConsecutiveFailures,
   };
 };
 
@@ -66,8 +85,8 @@ export const nextPollLoopStateOnFailure = (
  * 폴링 사이클 한 번(리더 선출 확인 + pollOnce)을 실행한다. 실패해도 예외를
  * 밖으로 던지지 않고 삼켜서 while 루프가 계속 살아있게 한다 — k8s API
  * 오류(ENETUNREACH 등)나 크롤 실패로 프로세스가 죽어 파드가 재시작하는 걸 막는다.
- * 연속 실패가 임계치에 도달하면 markReady(false) 로 readiness 를 내려
- * 프로브가 알아채게 하고, 회복하면 되돌린다.
+ * 비차단 실패가 연속 임계치에 도달하면 markReady(false) 로 readiness 를
+ * 내리고, 성공·부분 성공으로 회복하면 되돌린다. 차단 실패는 readiness 에 넣지 않는다.
  */
 /**
  * 다음 폴까지 대기 시간. 직전 폴이 차단이면 base * 2^(연속차단-1) 을 max 로 캡한
@@ -91,6 +110,13 @@ export const computeNextWaitMs = (
   const jitter = Math.max(0, config.requestIntervalJitterMs ?? 0);
   return config.requestIntervalMs + Math.floor(random() * jitter);
 };
+
+/**
+ * 보드 순회를 끝내지 못한(technicalAbort) 사이클의 실패 표시. 받은 글의 알림·상태 저장은 pollOnce 안에서
+ * 이미 끝난 뒤 호출부가 이걸 던진다 — 성공 지표/firstRun 을 갱신하지 않고 비차단 실패로 집계되게 한다.
+ */
+export const incompleteCycleError = (cycle: { technicalAbort?: boolean }): Error | undefined =>
+  cycle.technicalAbort ? new Error('poll cycle incomplete: browser deadline exceeded before all boards were fetched') : undefined;
 
 export type PollAttemptOutcome = 'success' | 'partial' | 'blocked' | 'failed';
 
