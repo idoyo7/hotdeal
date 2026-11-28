@@ -660,10 +660,13 @@ export const waitForChallengeToClear = async (
   options: {
     maxWaitMs: number;
     intervalMs?: number;
+    /** 통과 판정. 기본은 마커가 없어졌는지. 상태코드 차단으로 시작한 시도는 게시판 본문까지 요구한다. */
+    isCleared?: (body: string) => boolean;
     sleep?: (ms: number) => Promise<void>;
     now?: () => number;
   }
 ): Promise<ChallengeWaitResult> => {
+  const isCleared = options.isCleared ?? ((candidate: string) => findBlockMarker(candidate) === undefined);
   const intervalMs = options.intervalMs ?? CHALLENGE_POLL_INTERVAL_MS;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = options.now ?? Date.now;
@@ -685,7 +688,7 @@ export const waitForChallengeToClear = async (
       }
       continue;
     }
-    if (findBlockMarker(body) === undefined) {
+    if (isCleared(body)) {
       return { body, outcome: 'passed', waitedMs: now() - startedAt };
     }
   }
@@ -727,9 +730,14 @@ type PlaywrightInner = (
 
 // 테스트 전용 주입점: Playwright 없이 마감·조기 종료 경로를 검증한다.
 let playwrightInner: PlaywrightInner | undefined;
+let challengeClock: { sleep?: (ms: number) => Promise<void>; now?: () => number } = {};
 export const __testing = {
   setPlaywrightInner(fn: PlaywrightInner | undefined): void {
     playwrightInner = fn;
+  },
+  /** 챌린지 대기의 sleep/now 주입(실제 30초를 기다리지 않기 위함). */
+  setChallengeClock(clock: { sleep?: (ms: number) => Promise<void>; now?: () => number }): void {
+    challengeClock = clock;
   },
   setAttemptSlackMs(ms: number): void {
     playwrightAttemptSlackMs = ms;
@@ -849,21 +857,36 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
       await page.waitForTimeout(config.playwrightWaitAfterLoadMs);
     }
 
-    let body = await raceWithDeadline(
-      page.content(),
-      config.playwrightNavigationTimeoutMs,
-      'page.content'
-    );
+    // 차단 상태코드를 받은 시도는 첫 읽기가 페이지 전환 중 예외를 던져도 삼키고(본문 미확보 상태로)
+    // 대기 루프로 들어간다 — 전환은 대기형 중간 페이지의 정상 진행이다. 마감 초과는 삼키지 않는다.
+    // 정상 상태코드의 첫 읽기 예외는 기존대로 전파한다.
+    let body = '';
+    try {
+      body = await raceWithDeadline(page.content(), config.playwrightNavigationTimeoutMs, 'page.content');
+    } catch (error) {
+      if (statusMarker === undefined || error instanceof DeadlineExceededError) {
+        throw error;
+      }
+    }
 
     let marker = findBlockMarker(body);
     if (marker !== undefined) {
       progress.sawMarker = true;
     }
     const challengeWaitMs = config.playwrightChallengeWaitMs ?? 0;
-    if (marker !== undefined && challengeWaitMs > 0) {
-      const detectedMarker = marker;
+    // 통과 판정: 마커가 없어야 하고, 차단 상태코드로 시작한 시도는 게시판 본문까지 요구한다.
+    // (상태코드가 정상이었던 시도는 기존대로 마커 소멸만으로 통과 — 마커가 있던 200 페이지가
+    // 게시판이 아닌 곳으로 넘어가도 곧바로 파싱 0건 실패로 이어져 안전 측이므로 기준을 늘리지 않았다.)
+    const isCleared = (candidate: string): boolean =>
+      findBlockMarker(candidate) === undefined &&
+      (statusMarker === undefined || looksLikeBoardPage(candidate, candidateUrl, config));
+    // 대기 진입 조건은 "마커가 보임"이 아니라 "통과가 아직 확인되지 않음"이다. 430 대기형 중간
+    // 페이지는 JS 로 스스로 새로고침하는 중이라 content() 를 읽는 시점에 마커가 이미 없을 수 있다.
+    const enteredWait = !isCleared(body) && challengeWaitMs > 0;
+    if (enteredWait) {
+      const detectedMarker = marker ?? statusMarker ?? 'unknown';
       const { title, snippet } = extractChallengeSnippet(body);
-      const waited = await waitForChallengeToClear(page, body, { maxWaitMs: challengeWaitMs });
+      const waited = await waitForChallengeToClear(page, body, { maxWaitMs: challengeWaitMs, isCleared, ...challengeClock });
       body = waited.body;
       marker = findBlockMarker(body);
       metrics.inc('hotdeal_challenge_total', { outcome: waited.outcome });
@@ -911,6 +934,8 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
         event: 'monitor.fetch.blocked',
         url: candidateUrl,
         marker: blockedBy,
+        // 종료 사유 구분: 대기에 들어가 timeout 났는지, 대기 기능이 꺼져(0) 들어가지 못했는지
+        reason: enteredWait ? 'challenge_wait_timeout' : 'wait_not_entered',
       });
       return {
         note: 'playwright blocked by anti-bot page',

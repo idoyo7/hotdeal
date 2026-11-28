@@ -1245,3 +1245,128 @@ test('옛 브라우저의 늦은 cookies()/close() 실패가 새 브라우저의
     __testing.resetBrowser();
   }
 });
+
+// --- 상태코드 중간 페이지(430) 대기 ---
+const withFakeChallengeClock = async (fn) => {
+  let t = 0;
+  __testing.setChallengeClock({ now: () => t, sleep: async (ms) => { t += ms; } });
+  try {
+    return await fn();
+  } finally {
+    __testing.setChallengeClock({});
+  }
+};
+
+const challengeCounts = async () => {
+  const { metrics } = await import('../dist/metrics.js');
+  return {
+    passed: metrics.get('hotdeal_challenge_total', { outcome: 'passed' }),
+    timeout: metrics.get('hotdeal_challenge_total', { outcome: 'timeout' }),
+  };
+};
+
+const runStatusCase = async (status, contents, { waitMs = 30000 } = {}) => {
+  const { metrics } = await import('../dist/metrics.js');
+  metrics.reset();
+  let n = 0;
+  let reads = 0;
+  const config = pwConfig({ playwrightNavigationTimeoutMs: 500, playwrightChallengeWaitMs: waitMs, maxPagesPerPoll: 1 });
+  __testing.installBrowser(
+    fakeBrowser(
+      statusPage(status, async () => {
+        reads += 1;
+        const c = contents[Math.min(n++, contents.length - 1)];
+        if (c instanceof Error) throw c;
+        return c;
+      })
+    ),
+    config
+  );
+  try {
+    const { captured, result } = await withFakeChallengeClock(() =>
+      captureLog(() => fetchLatestPosts(config).then((r) => r, (e) => e))
+    );
+    return { result, reads, counts: await challengeCounts(), logs: parsedLogs(captured) };
+  } finally {
+    __testing.resetBrowser();
+  }
+};
+
+const BOARD = POSTS_HTML(7600001, '게시판');
+const BLANK = '<html><body>잠시 기다리면 접속됩니다</body></html>';
+
+test('430 + 첫 본문 마커 없음(게시판 아님) + 이후 게시판: 대기 끝에 passed', async () => {
+  const { result, counts, logs } = await runStatusCase(430, [BLANK, BLANK, BOARD]);
+  assert.equal(result.blocked, false);
+  assert.equal(result.posts.length, 1);
+  assert.deepEqual(counts, { passed: 1, timeout: 0 });
+  const ch = logs.filter((e) => e.event === 'monitor.fetch.challenge');
+  assert.equal(ch.length, 1);
+  assert.equal(ch[0].marker, 'http_status_430');
+  assert.equal(ch[0].outcome, 'passed');
+});
+
+test('430 + 끝까지 게시판 아님: timeout 으로 blocked', async () => {
+  const { result, counts, reads } = await runStatusCase(430, [BLANK], { waitMs: 6000 });
+  assert.ok(result instanceof AntiBotBlockedError);
+  assert.deepEqual(counts, { passed: 0, timeout: 1 });
+  assert.ok(reads >= 3);
+});
+
+test('430 + 첫 본문 마커 있음 -> 게시판: passed (기존 경로)', async () => {
+  const { result, counts, logs } = await runStatusCase(430, [MARKER_HTML, BOARD]);
+  assert.equal(result.blocked, false);
+  assert.equal(result.posts.length, 1);
+  assert.deepEqual(counts, { passed: 1, timeout: 0 });
+  assert.equal(logs.find((e) => e.event === 'monitor.fetch.challenge').marker, '에펨코리아 보안 시스템');
+});
+
+test('430 + 마커가 사라져도 게시판이 아니면 passed 아님', async () => {
+  const { result, counts } = await runStatusCase(430, [MARKER_HTML, BLANK], { waitMs: 6000 });
+  assert.ok(result instanceof AntiBotBlockedError);
+  assert.deepEqual(counts, { passed: 0, timeout: 1 });
+});
+
+test('200 + 마커 없음: 대기 없이 정상', async () => {
+  const { result, counts, reads } = await runStatusCase(200, [BOARD]);
+  assert.equal(result.blocked, false);
+  assert.equal(result.posts.length, 1);
+  assert.deepEqual(counts, { passed: 0, timeout: 0 });
+  assert.equal(reads, 1);
+});
+
+test('430 + 전환 중 content() 예외 몇 번 뒤 게시판: passed', async () => {
+  const nav = new Error('Execution context was destroyed, most likely because of a navigation');
+  const { result, counts } = await runStatusCase(430, [BLANK, nav, nav, BOARD]);
+  assert.equal(result.blocked, false);
+  assert.equal(result.posts.length, 1);
+  assert.deepEqual(counts, { passed: 1, timeout: 0 });
+});
+
+test('430 + 첫 content() 예외 + 이후 게시판: 대기에 들어가 passed', async () => {
+  const nav = new Error('Execution context was destroyed, most likely because of a navigation');
+  const { result, counts } = await runStatusCase(430, [nav, BLANK, BOARD]);
+  assert.equal(result.blocked, false);
+  assert.equal(result.posts.length, 1);
+  assert.deepEqual(counts, { passed: 1, timeout: 0 });
+});
+
+test('430 + 첫 content() 예외 + 끝까지 게시판 아님: timeout, blocked, 사유 challenge_wait_timeout', async () => {
+  const nav = new Error('Execution context was destroyed');
+  const { result, counts, logs } = await runStatusCase(430, [nav, BLANK], { waitMs: 6000 });
+  assert.ok(result instanceof AntiBotBlockedError);
+  assert.deepEqual(counts, { passed: 0, timeout: 1 });
+  assert.equal(logs.find((e) => e.event === 'monitor.fetch.blocked').reason, 'challenge_wait_timeout');
+});
+
+test('대기 기능 꺼짐(0) + 430 이면 wait_not_entered 사유로 blocked', async () => {
+  const { result, logs } = await runStatusCase(430, [BLANK], { waitMs: 0 });
+  assert.ok(result instanceof AntiBotBlockedError);
+  assert.equal(logs.find((e) => e.event === 'monitor.fetch.blocked').reason, 'wait_not_entered');
+});
+
+test('200 + 첫 content() 예외: 기존대로 대기 없이 일반 실패(차단 아님)', async () => {
+  const { result, counts } = await runStatusCase(200, [new Error('boom')]);
+  assert.ok(result instanceof Error && !(result instanceof AntiBotBlockedError));
+  assert.deepEqual(counts, { passed: 0, timeout: 0 });
+});
