@@ -28,7 +28,7 @@ ESM (`"type": "module"`) 프로젝트. TypeScript 소스는 `src/`, 빌드 출�
 **핵심 흐름**: `index.ts` (main loop) → `monitor.ts` (크롤링+파싱) → `notifier.ts` (알림 전송)
 
 - **`config.ts`** — 환경변수 기반 설정. `getConfig()`이 모든 설정을 파싱하여 `AppConfig` 반환. `dotenv` 사용.
-- **`monitor.ts`** — Cheerio 기반 HTML 파싱. `fetchLatestPosts()`가 보드 URL들을 순회하며 게시글 추출. 크롤링 모드: `playwright` (기본) / `http` / `auto`. 한국어 상대 날짜 파싱 (`3분전`, `어제` 등) 내장. `keywordMatchesTitle()`은 NFKC 정규화 + 구두점 제거 후 매칭.
+- **`monitor.ts`** — Cheerio 기반 HTML 파싱. `fetchLatestPosts()`가 보드 URL들을 순회하며 게시글 추출. 크롤링 모드: `playwright` (기본) / `http` / `auto`. 한국어 상대 날짜 파싱 (`3분전`, `어제` 등) 내장. `keywordMatchesTitle()`은 NFKC 정규화 + 구두점 제거 후 매칭. 보드가 (차단·마감 중단 없이) 한 건도 파싱 못 하면 `monitor.fetch.board.failed` ERROR 로그와 `hotdeal_board_fetch_failed_total`을 남긴다.
 - **`index.ts`** — 메인 루프. `pollOnce()`가 크롤링→키워드 매칭→중복 체크→알림 전송을 한 사이클로 수행. 첫 실행과 이후 실행에서 lookback/페이지 수가 다름 (`startup*` vs 일반). 시그널 핸들링(SIGTERM/SIGINT)으로 graceful shutdown.
 - **`stateStore.ts`** — 중복 알림 방지. 3가지 모드: 메모리(기본), 파일(`USE_FILE_STATE`), Redis(`USE_REDIS_STATE`). Redis 모드에서 `claim()`은 `SET NX`로 원자적 잠금.
 - **`leaderElection.ts`** — Kubernetes Lease API 기반 리더 선출. 다중 Pod 환경에서 리더만 폴링 수행.

@@ -29,6 +29,7 @@ const DEFS: SeriesDef[] = [
   { name: 'hotdeal_consecutive_blocked', help: 'Consecutive anti-bot blocked cycles.', kind: 'gauge', labels: [{}] },
   { name: 'hotdeal_consecutive_failures', help: 'Consecutive failed cycles.', kind: 'gauge', labels: [{}] },
   { name: 'hotdeal_posts_fetched_total', help: 'Posts collected from boards.', kind: 'counter', labels: [{}] },
+  { name: 'hotdeal_board_fetch_failed_total', help: 'Boards that parsed no posts (excluding block/deadline aborts).', kind: 'counter', labels: [{}] },
   {
     name: 'hotdeal_alerts_total',
     help: 'Posts alerted, by delivery result (dry-run not counted).',
