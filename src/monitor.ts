@@ -158,6 +158,7 @@ const MAX_PARENT_DEPTH = 4;
 // 그대로 되돌려주면 이 문자열 하나만으로 차단 오탐이 난다. 실제 안티봇 페이지는
 // 항상 한글 차단 문구를 동반하므로 그 문구만 신호로 남긴다.
 const ANTI_BOT_MARKERS = ['에펨코리아 보안 시스템', '수동 접속 갱신'];
+
 const DEFAULT_USER_AGENTS = [
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
@@ -729,7 +730,8 @@ type PlaywrightFetchResult = {
 // 시도 중 관측한 사실. 마감 초과를 어떻게 분류할지의 근거다.
 // - sawMarker: 차단 증거(마커를 읽었거나 goto 가 차단 상태코드를 받음). 챌린지 통과나 정상 본문 확보 시 해제.
 // - body: 마커 없는 정상 본문을 이미 확보했다면 그 본문. 이후 쿠키/정리 단계의 마감은 결과를 바꾸지 않는다.
-type PlaywrightAttemptProgress = { sawMarker: boolean; body?: string; browser?: Browser };
+// - deadlineAt: 이 시도의 절대 마감 시각(epoch ms). 진단 수집이 남은 시간을 넘지 않게 하는 근거.
+type PlaywrightAttemptProgress = { sawMarker: boolean; body?: string; browser?: Browser; deadlineAt?: number };
 
 const deadlineResult = (
   progress: PlaywrightAttemptProgress,
@@ -788,7 +790,7 @@ const fetchCandidateByPlaywright = async (
     Math.max(0, config.playwrightWaitAfterLoadMs ?? 0) +
     Math.max(0, config.playwrightChallengeWaitMs ?? 0) +
     playwrightAttemptSlackMs;
-  const progress: PlaywrightAttemptProgress = { sawMarker: false };
+  const progress: PlaywrightAttemptProgress = { sawMarker: false, deadlineAt: Date.now() + budgetMs };
   try {
     return await raceWithDeadline(
       (playwrightInner ?? fetchCandidateByPlaywrightUnbounded)(candidateUrl, userAgent, config, progress),
@@ -819,6 +821,143 @@ const looksLikeBoardPage = (body: string, url: string, config: AppConfig): boole
   }
 };
 
+const DIAGNOSTICS_MAX_REQUESTS = 60;
+const DIAGNOSTICS_MAX_SCRIPTS = 30;
+const DIAGNOSTICS_MAX_ITEMS = 10;
+const DIAGNOSTICS_MAX_INPUTS = 20;
+const DIAGNOSTICS_TITLE_LENGTH = 200;
+// 진단 파싱 전에 본문을 먼저 자른다(거대한 본문으로 CPU 를 쓰지 않게).
+const DIAGNOSTICS_MAX_PARSE_CHARS = 200_000;
+// 남은 시간이 이보다 적으면 비동기 수집(쿠키)을 건너뛰고 확보한 값만 남긴다.
+const DIAGNOSTICS_MIN_ASYNC_BUDGET_MS = 500;
+
+// 진단 로그에 남는 URL 은 전부 이 헬퍼를 거친다: 쿼리스트링·fragment 를 버리고 origin+pathname 만 남긴다.
+const safeUrl = (value: string, base?: string): string => {
+  try {
+    const parsed = new URL(value, base);
+    const head = parsed.origin === 'null' ? `${parsed.protocol}[omitted]` : `${parsed.origin}${parsed.pathname}`;
+    return head.slice(0, 200);
+  } catch {
+    return '[unparseable]';
+  }
+};
+
+type ObservedRequest = {
+  method: string;
+  type: string;
+  url: string;
+  status?: number;
+  failure?: string;
+  abortedByMonitor: boolean;
+};
+
+// 확인 페이지 진단용 관측 기록. 어떤 수집도 요청 결과에 영향을 주지 않는다.
+type AttemptObservation = {
+  /** true 가 되면 라우트 핸들러가 image/media/font 도 통과시킨다(차단·확인 페이지 감지 시). */
+  resourcesUnblocked: boolean;
+  /** 진단용: 메인 프레임 navigation 응답 중 가장 마지막 것의 상태코드. 차단 판정에는 쓰지 않는다. */
+  lastMainStatus?: number;
+  /** 리소스 차단 해제 전에 모니터가 abort 한 요청 수(requests 는 60건 상한이라 따로 센다). */
+  abortedBeforeUnblock: number;
+  requests: ObservedRequest[];
+};
+
+const buildChallengeDiagnostics = async (
+  html: string,
+  context: { cookies(): Promise<Array<{ name: string; domain: string }>> },
+  observation: AttemptObservation,
+  userAgent: string,
+  candidateUrl: string,
+  finalUrl: string,
+  endAt: number
+): Promise<Record<string, unknown>> => {
+  const base = finalUrl || candidateUrl;
+  const scripts: string[] = [];
+  let inlineScripts = 0;
+  let inlineScriptsLength = 0;
+  let title = '';
+  let metaRefresh = false;
+  const forms: Array<{ action: string; inputs: Array<{ name: string; type: string }> }> = [];
+  const iframes: string[] = [];
+  // 남은 시간이 없으면 파싱도 건너뛰고 상태·요청 요약만 남긴다.
+  const hasTime = (): boolean => endAt - Date.now() >= DIAGNOSTICS_MIN_ASYNC_BUDGET_MS;
+  const parsed = hasTime();
+  try {
+    if (!parsed) {
+      throw new Error('no time left to parse');
+    }
+    const $ = load(html.slice(0, DIAGNOSTICS_MAX_PARSE_CHARS));
+    title = $('title').first().text().replace(/\s+/g, ' ').trim().slice(0, DIAGNOSTICS_TITLE_LENGTH);
+    metaRefresh = $('meta')
+      .toArray()
+      .some((element) => ($(element).attr('http-equiv') ?? '').toLowerCase() === 'refresh');
+    $('script').each((_, element) => {
+      const src = $(element).attr('src');
+      if (src) {
+        if (scripts.length < DIAGNOSTICS_MAX_SCRIPTS) {
+          scripts.push(safeUrl(src, base));
+        }
+      } else {
+        inlineScripts += 1;
+        inlineScriptsLength += $(element).text().length;
+      }
+    });
+    $('form').each((_, element) => {
+      if (forms.length >= DIAGNOSTICS_MAX_ITEMS) {
+        return;
+      }
+      const inputs: Array<{ name: string; type: string }> = [];
+      $(element)
+        .find('input')
+        .each((__, input) => {
+          if (inputs.length < DIAGNOSTICS_MAX_INPUTS) {
+            inputs.push({ name: ($(input).attr('name') ?? '').slice(0, 100), type: ($(input).attr('type') ?? 'text').slice(0, 30) });
+          }
+        });
+      forms.push({ action: safeUrl($(element).attr('action') ?? '', base), inputs });
+    });
+    $('iframe').each((_, element) => {
+      const src = $(element).attr('src');
+      if (src && iframes.length < DIAGNOSTICS_MAX_ITEMS) {
+        iframes.push(safeUrl(src, base));
+      }
+    });
+  } catch {
+    // 파싱 실패는 무시
+  }
+  let cookies: Array<{ name: string; domain: string }> | undefined;
+  // 동기 파싱이 끝난 뒤의 실제 잔여 시간으로 다시 판단한다.
+  const cookieBudgetMs = endAt - Date.now();
+  if (cookieBudgetMs >= DIAGNOSTICS_MIN_ASYNC_BUDGET_MS) {
+    try {
+      const all = await raceWithDeadline(
+        context.cookies(),
+        Math.min(PLAYWRIGHT_CLEANUP_TIMEOUT_MS, cookieBudgetMs),
+        'context.cookies'
+      );
+      cookies = all.map((cookie) => ({ name: cookie.name, domain: cookie.domain }));
+    } catch {
+      // 쿠키 수집 실패는 무시
+    }
+  }
+  return {
+    url: safeUrl(candidateUrl),
+    finalUrl: finalUrl ? safeUrl(finalUrl) : '',
+    mainStatus: observation.lastMainStatus,
+    userAgent,
+    title,
+    metaRefresh,
+    forms,
+    iframes,
+    scripts: { external: scripts, inlineCount: inlineScripts, inlineTotalLength: inlineScriptsLength },
+    abortedBeforeUnblock: observation.abortedBeforeUnblock,
+    ...(parsed ? {} : { parseSkipped: true }),
+    requests: observation.requests,
+    // 쿠키는 이름과 도메인만 — 값은 절대 남기지 않는다. 남은 시간이 없어 건너뛰면 필드가 없다.
+    ...(cookies === undefined ? { cookiesSkipped: true } : { cookies }),
+  };
+};
+
 const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
   candidateUrl,
   userAgent,
@@ -847,17 +986,77 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
       await context.addCookies(storedCookies).catch(() => {});
     }
 
+    // 평소엔 image/media/font 를 막지만, 차단·확인 페이지가 감지되면(unblock) 그 컨텍스트의 모든
+    // 요청을 통과시킨다 — 확인 페이지가 스스로 필요로 하는 리소스를 우리가 막지 않기 위해서다.
+    const observation: AttemptObservation = { resourcesUnblocked: false, abortedBeforeUnblock: 0, requests: [] };
+    const entries = new WeakMap<object, ObservedRequest>();
+    const observe = (request: { method(): string; resourceType(): string; url(): string }): ObservedRequest | undefined => {
+      try {
+        const known = entries.get(request);
+        if (known) {
+          return known;
+        }
+        if (observation.requests.length >= DIAGNOSTICS_MAX_REQUESTS) {
+          return undefined;
+        }
+        const entry: ObservedRequest = {
+          method: request.method(),
+          type: request.resourceType(),
+          url: safeUrl(request.url()).slice(0, 160),
+          abortedByMonitor: false,
+        };
+        entries.set(request, entry);
+        observation.requests.push(entry);
+        return entry;
+      } catch {
+        return undefined;
+      }
+    };
+
     await context.route('**/*', (route) => {
-      const type = route.request().resourceType();
-      if (type === 'image' || type === 'media' || type === 'font') {
+      const request = route.request();
+      const type = request.resourceType();
+      if (!observation.resourcesUnblocked && (type === 'image' || type === 'media' || type === 'font')) {
+        const entry = observe(request);
+        if (entry) {
+          entry.abortedByMonitor = true;
+        }
+        observation.abortedBeforeUnblock += 1;
         void route.abort();
         return;
       }
 
+      observe(request);
       void route.continue();
     });
 
     const page = await context.newPage();
+    try {
+      page.on('response', (res) => {
+        try {
+          const entry = observe(res.request());
+          if (entry) {
+            entry.status = res.status();
+          }
+          if (res.request().isNavigationRequest() && res.request().frame() === page.mainFrame()) {
+            observation.lastMainStatus = res.status();
+            if (BLOCK_STATUSES.has(res.status())) {
+              observation.resourcesUnblocked = true;
+            }
+          }
+        } catch {
+          // 관측 실패는 무시
+        }
+      });
+      page.on('requestfailed', (req) => {
+        const entry = observe(req);
+        if (entry) {
+          entry.failure = req.failure()?.errorText ?? 'requestfailed';
+        }
+      });
+    } catch {
+      // 이벤트 구독 실패는 무시
+    }
     const response = await page.goto(candidateUrl, {
       waitUntil: 'domcontentloaded',
       timeout: config.playwrightNavigationTimeoutMs,
@@ -869,6 +1068,10 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
     if (response && BLOCK_STATUSES.has(response.status())) {
       statusMarker = `http_status_${response.status()}`;
       progress.sawMarker = true;
+      observation.resourcesUnblocked = true;
+    }
+    if (response && observation.lastMainStatus === undefined) {
+      observation.lastMainStatus = response.status();
     }
 
     if (config.playwrightWaitAfterLoadMs > 0) {
@@ -890,6 +1093,7 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
     let marker = findBlockMarker(body);
     if (marker !== undefined) {
       progress.sawMarker = true;
+      observation.resourcesUnblocked = true;
     }
     const challengeWaitMs = config.playwrightChallengeWaitMs ?? 0;
     // 통과 판정: 마커가 없어야 하고, 차단 상태코드로 시작한 시도는 게시판 본문까지 요구한다.
@@ -914,9 +1118,29 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
         marker: detectedMarker,
         outcome: waited.outcome,
         waitedMs: waited.waitedMs,
+        resourcesUnblocked: observation.resourcesUnblocked,
         title,
         snippet,
       });
+      if (waited.outcome === 'timeout') {
+        // 다음 차단 때 확인 페이지가 무엇을 요구하는지 보려는 진단. 실패·지연이 결과를 바꾸지 않게 상한을 둔다.
+        try {
+          let finalUrl = '';
+          try {
+            finalUrl = page.url();
+          } catch {
+            // 무시
+          }
+          // 수집 종료 시각: 시도 절대 마감에서 뒤따르는 context.close 몫을 뺀 시각.
+          const endAt = (progress.deadlineAt ?? Infinity) - PLAYWRIGHT_CLEANUP_TIMEOUT_MS;
+          const diagnostics = await buildChallengeDiagnostics(
+            body, context, observation, userAgent, candidateUrl, finalUrl, endAt
+          );
+          logger.warn('anti-bot challenge diagnostics', { event: 'monitor.fetch.challenge.diagnostics', ...diagnostics });
+        } catch {
+          // 진단 수집 실패는 요청 결과에 영향 없음
+        }
+      }
     }
 
     // 증거 해제(통과 확인) 기준: 마커가 없어야 하고, 차단 상태코드를 받았던 시도라면 추가로
@@ -1135,7 +1359,8 @@ const extractFromCandidates = (doc: CheerioAPI, baseUrl: string, config: AppConf
     }
 
     if (!isValidPostId(stableId)) {
-      logger.warn('rejected parsed item without a resolvable post id', {
+      // 게시글이 아닌 링크(메뉴·카테고리 탭)마다 한 줄씩 나와 페이지당 수백 줄이 된다. 평소에는 debug 로만 남긴다.
+      logger.debug('rejected parsed item without a resolvable post id', {
         event: 'monitor.parse.rejected',
         reason: 'unresolved_post_id',
         title: cleanTitle,
@@ -1223,7 +1448,8 @@ const extractWithFallback = (doc: CheerioAPI, baseUrl: string, config: AppConfig
     }
 
     if (!isValidPostId(stableId)) {
-      logger.warn('rejected parsed item without a resolvable post id', {
+      // 게시글이 아닌 링크(메뉴·카테고리 탭)마다 한 줄씩 나와 페이지당 수백 줄이 된다. 평소에는 debug 로만 남긴다.
+      logger.debug('rejected parsed item without a resolvable post id', {
         event: 'monitor.parse.rejected',
         reason: 'unresolved_post_id',
         title: cleanTitle,
@@ -1314,6 +1540,7 @@ const fetchFromBoardSource = async (
 
       for (const candidateUrl of urlCandidates) {
         const requestSummary = `${activeBoardUrl}${candidateUrl === activeBoardUrl ? '' : ` -> ${candidateUrl}`}`;
+
         const userAgent = userAgents[attemptIndex % userAgents.length] ?? config.userAgent;
         attemptIndex += 1;
 

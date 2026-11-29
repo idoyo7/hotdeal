@@ -43,6 +43,7 @@ ESM (`"type": "module"`) 프로젝트. TypeScript 소스는 `src/`, 빌드 출�
 - 테스트는 `tests/*.js`로 작성 (Node.js built-in test runner, `node:test` + `node:assert/strict`). `dist/` 빌드 결과물을 import함.
 - 보드 URL 실패 시 자동으로 모바일/데스크톱 미러 URL 생성하여 fallback (`deriveBoardMirrors`)
 - 게시글 ID는 URL에서 숫자 추출하여 `fmkorea-post:{number}` 형태로 정규화 (`normalizePostId`)
+- Playwright 컨텍스트는 평소 image/media/font를 abort하지만, 차단 상태코드나 마커를 감지한 이후의 요청은 모두 통과시킨다(`resourcesUnblocked`). 대기 timeout 시 `monitor.fetch.challenge.diagnostics` 로그를 남긴다.
 - anti-bot 차단 감지: `에펨코리아 보안 시스템`, `ddosCheckOnly` 등의 마커 확인
 - 환경변수 참조는 `getEnv()` → `toBoolean()`/`toInt()`/`splitKeywords()` 헬퍼 사용
 
