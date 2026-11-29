@@ -1516,3 +1516,255 @@ test('blocked boards (aborted or not) do not increment the board failure counter
     globalThis.fetch = originalFetch;
   }
 });
+
+// --- 리소스 차단 해제 / 진단 로그 ---
+// 컨텍스트 옵션·route 핸들러·page 이벤트 핸들러를 붙잡는 가짜 브라우저.
+const recordingBrowser = ({ status, content, cookies = async () => [] }) => {
+  const rec = { contextOptions: [], routeHandler: undefined, pageHandlers: {}, emitNav: undefined };
+  const mainFrame = {};
+  const browser = {
+    isConnected: () => true,
+    close: async () => {},
+    newContext: async (options) => {
+      rec.contextOptions.push(options);
+      return {
+        addCookies: async () => {},
+        route: async (_pattern, handler) => { rec.routeHandler = handler; },
+        cookies,
+        close: async () => {},
+        newPage: async () => ({
+          on: (name, handler) => { rec.pageHandlers[name] = handler; },
+          mainFrame: () => mainFrame,
+          url: () => 'https://www.fmkorea.com/final',
+          goto: async () => {
+            rec.emitNav = (navStatus) =>
+              rec.pageHandlers.response?.({
+                status: () => navStatus,
+                request: () => ({
+                  isNavigationRequest: () => true,
+                  frame: () => mainFrame,
+                  method: () => 'GET',
+                  resourceType: () => 'document',
+                  url: () => 'https://www.fmkorea.com/index.php?mid=a',
+                }),
+              });
+            // 문서 응답이 오면 response 이벤트가 먼저 발생한다.
+            rec.pageHandlers.response?.({
+              status: () => status,
+              request: () => ({
+                isNavigationRequest: () => true,
+                frame: () => mainFrame,
+                method: () => 'GET',
+                resourceType: () => 'document',
+                url: () => 'https://www.fmkorea.com/index.php?mid=a&secret=1',
+              }),
+            });
+            return { status: () => status };
+          },
+          waitForTimeout: async () => {},
+          content,
+        }),
+      };
+    },
+  };
+  return { browser, rec };
+};
+
+const routeCall = (rec, type) => {
+  const calls = [];
+  rec.routeHandler({
+    request: () => ({
+      resourceType: () => type,
+      method: () => 'GET',
+      url: () => `https://img.fmkorea.com/a.png?x=1`,
+    }),
+    abort: async () => { calls.push('abort'); },
+    continue: async () => { calls.push('continue'); },
+  });
+  return calls;
+};
+
+const runRecording = async (opts, configOverrides = {}) => {
+  const { browser, rec } = recordingBrowser(opts);
+  const config = pwConfig({
+    playwrightNavigationTimeoutMs: 500,
+    playwrightChallengeWaitMs: 6000,
+    maxPagesPerPoll: 1,
+    ...configOverrides,
+  });
+  __testing.installBrowser(browser, config);
+  try {
+    const out = await withFakeChallengeClock(() =>
+      captureLog(() => fetchLatestPosts(config).then((r) => r, (e) => e))
+    );
+    return { rec, result: out.result, logs: parsedLogs(out.captured) };
+  } finally {
+    __testing.resetBrowser();
+  }
+};
+
+test('route 핸들러: 메인 문서가 200 이면 image 를 abort', async () => {
+  const { rec } = await runRecording({ status: 200, content: async () => POSTS_HTML(8100003, '정상') });
+  assert.deepEqual(routeCall(rec, 'image'), ['abort']);
+  assert.deepEqual(routeCall(rec, 'document'), ['continue']);
+});
+
+test('route 핸들러: 메인 문서가 429/430 이면 image 도 continue', async () => {
+  for (const status of [429, 430]) {
+    const { rec, logs } = await runRecording({ status, content: async () => MARKER_HTML });
+    assert.deepEqual(routeCall(rec, 'image'), ['continue'], `status=${status}`);
+    assert.equal(logs.find((e) => e.event === 'monitor.fetch.challenge').resourcesUnblocked, true);
+  }
+});
+
+test('상태코드는 200 이어도 본문 마커가 보이면 이후 image 요청을 통과시킨다', async () => {
+  const { rec, logs } = await runRecording({ status: 200, content: async () => MARKER_HTML });
+  assert.deepEqual(routeCall(rec, 'image'), ['continue']);
+  assert.equal(logs.find((e) => e.event === 'monitor.fetch.challenge').resourcesUnblocked, true);
+});
+
+test('정상 200 시도에는 challenge 로그가 없고 abort 상태가 유지된다', async () => {
+  const { logs } = await runRecording({ status: 200, content: async () => POSTS_HTML(8100004, '정상') });
+  assert.equal(logs.filter((e) => e.event === 'monitor.fetch.challenge').length, 0);
+});
+
+test('대기 timeout: diagnostics 로그가 1회, 쿠키 값 없이 남는다', async () => {
+  const { logs, rec } = await runRecording({
+    version: '156.0.1.2',
+    status: 429,
+    content: async () => MARKER_HTML,
+    cookies: async () => [{ name: 'ak_bmsc', value: 'SECRET-VALUE', domain: '.fmkorea.com', path: '/' }],
+  });
+  const diag = logs.filter((e) => e.event === 'monitor.fetch.challenge.diagnostics');
+  assert.equal(diag.length, 1);
+  const d = diag[0];
+  assert.equal(d.mainStatus, 429);
+  assert.equal(d.finalUrl, 'https://www.fmkorea.com/final');
+  assert.equal(d.snippet, undefined);
+  assert.equal(d.abortedBeforeUnblock, 0);
+  assert.equal(d.html, undefined);
+  assert.equal(d.scripts.inlineCount, 1);
+  assert.deepEqual(d.cookies, [{ name: 'ak_bmsc', domain: '.fmkorea.com' }]);
+  assert.equal(JSON.stringify(d).includes('SECRET-VALUE'), false);
+  assert.ok(d.requests.some((r) => r.type === 'document' && r.status === 429 && !r.url.includes('?')));
+  assert.ok(rec.routeHandler);
+});
+
+test('diagnostics: 라우트에서 abort 한 요청은 aborted_by_monitor 로 구분된다', async () => {
+  // 200 + 마커 없음으로 시작해 image 를 먼저 막고(=정상 시도 중), 같은 시도 안에서 마커가 보이는 경우
+  const { browser, rec } = recordingBrowser({ status: 200, content: async () => MARKER_HTML });
+  const origNewContext = browser.newContext;
+  browser.newContext = async (o) => {
+    const ctx = await origNewContext(o);
+    const origNewPage = ctx.newPage;
+    ctx.newPage = async () => {
+      const page = await origNewPage();
+      const origGoto = page.goto;
+      page.goto = async () => {
+        const r = await origGoto();
+        routeCall(rec, 'image'); // 마커가 보이기 전 초기 이미지 요청 -> abort
+        return r;
+      };
+      return page;
+    };
+    return ctx;
+  };
+  const config = pwConfig({ playwrightNavigationTimeoutMs: 500, playwrightChallengeWaitMs: 6000, maxPagesPerPoll: 1 });
+  __testing.installBrowser(browser, config);
+  try {
+    const out = await withFakeChallengeClock(() => captureLog(() => fetchLatestPosts(config).then((r) => r, (e) => e)));
+    const d = parsedLogs(out.captured).find((e) => e.event === 'monitor.fetch.challenge.diagnostics');
+    assert.ok(d.requests.some((r) => r.type === 'image' && r.abortedByMonitor === true && r.status === undefined));
+    assert.equal(d.abortedBeforeUnblock, 1);
+  } finally {
+    __testing.resetBrowser();
+  }
+});
+
+test('챌린지가 통과되면 diagnostics 로그는 나오지 않는다', async () => {
+  let n = 0;
+  const { logs } = await runRecording({
+    version: '156.0.1.2',
+    status: 430,
+    content: async () => (++n === 1 ? MARKER_HTML : POSTS_HTML(8100005, '통과')),
+  });
+  assert.equal(logs.filter((e) => e.event === 'monitor.fetch.challenge').length, 1);
+  assert.equal(logs.filter((e) => e.event === 'monitor.fetch.challenge.diagnostics').length, 0);
+});
+
+test('diagnostics: 어떤 비밀 문자열(쿼리·fragment·hidden value·인라인 스크립트·쿠키 값)도 로그에 남지 않는다', async () => {
+  const html = `<html><head><title>확인 중</title><meta http-equiv="Refresh" content="5"></head><body>
+    에펨코리아 보안 시스템 접속 확인 중입니다
+    <form action="/verify?formq=SECRET_FORMQ#SECRET_FRAG" method="post"><input type="hidden" name="tok" value="SECRET_HIDDEN"><input name="x" type="text"></form>
+    <iframe src="https://c.example.com/f?ifq=SECRET_IFRAME"></iframe>
+    <script src="https://cdn.example.com/a.js?v=SECRET_SCRIPTQ"></script>
+    <script>var t = "SECRET_INLINE";</script></body></html>`;
+  const { rec, logs } = await runRecording({
+    status: 429,
+    content: async () => html,
+    cookies: async () => [{ name: 'ak_bmsc', value: 'SECRET_COOKIE', domain: '.fmkorea.com', path: '/' }],
+  }, {
+    boardUrls: ['https://www.fmkorea.com/index.php?mid=a&token=SECRET_CANDIDATE'],
+    boardUrl: 'https://www.fmkorea.com/index.php?mid=a&token=SECRET_CANDIDATE',
+  });
+  assert.ok(rec.routeHandler);
+  const diag = logs.filter((e) => e.event === 'monitor.fetch.challenge.diagnostics');
+  assert.equal(diag.length, 1);
+  const d = diag[0];
+  const text = JSON.stringify(d);
+  for (const secret of ['SECRET_CANDIDATE', 'SECRET_FORMQ', 'SECRET_FRAG', 'SECRET_HIDDEN', 'SECRET_IFRAME', 'SECRET_SCRIPTQ', 'SECRET_INLINE', 'SECRET_COOKIE']) {
+    assert.equal(text.includes(secret), false, secret);
+  }
+  assert.equal(d.url, 'https://www.fmkorea.com/index.php');
+  assert.equal(d.finalUrl, 'https://www.fmkorea.com/final');
+  assert.equal(d.metaRefresh, true);
+  assert.deepEqual(d.scripts.external, ['https://cdn.example.com/a.js']);
+  assert.equal(d.scripts.inlineCount, 1);
+  assert.deepEqual(d.iframes, ['https://c.example.com/f']);
+  assert.deepEqual(d.forms, [{ action: 'https://www.fmkorea.com/verify', inputs: [{ name: 'tok', type: 'hidden' }, { name: 'x', type: 'text' }] }]);
+});
+
+test('diagnostics: 마감까지 남은 시간이 없으면 쿠키 수집을 건너뛰고 축약 로그를 남긴다', async () => {
+  let cookieCalls = 0;
+  __testing.setAttemptSlackMs(0);
+  try {
+    const { logs } = await runRecording(
+      {
+        status: 429,
+        content: async () => MARKER_HTML,
+        cookies: async () => { cookieCalls += 1; return []; },
+      },
+      { playwrightNavigationTimeoutMs: 100, playwrightWaitAfterLoadMs: 0, playwrightChallengeWaitMs: 5200 }
+    );
+    const d = logs.find((e) => e.event === 'monitor.fetch.challenge.diagnostics');
+    assert.ok(d, 'diagnostics 로그는 남는다');
+    assert.equal(d.cookiesSkipped, true);
+    assert.equal(d.cookies, undefined);
+    assert.equal(cookieCalls, 0);
+  } finally {
+    __testing.setAttemptSlackMs(20_000);
+  }
+});
+
+test('goto 430 뒤 메인 프레임이 200 게시판으로 바뀌면 통과', async () => {
+  let rec;
+  let n = 0;
+  const { browser, rec: r } = recordingBrowser({
+    status: 430,
+    content: async () => {
+      if (++n === 1) return '<html><body>잠시 기다리면 접속됩니다</body></html>';
+      rec.emitNav(200);
+      return POSTS_HTML(8200001, '통과');
+    },
+  });
+  rec = r;
+  const config = pwConfig({ playwrightNavigationTimeoutMs: 500, playwrightChallengeWaitMs: 6000, maxPagesPerPoll: 1 });
+  __testing.installBrowser(browser, config);
+  try {
+    const out = await withFakeChallengeClock(() => captureLog(() => fetchLatestPosts(config)));
+    assert.equal(out.result.blocked, false);
+    assert.equal(out.result.posts.length, 1);
+  } finally {
+    __testing.resetBrowser();
+  }
+});
