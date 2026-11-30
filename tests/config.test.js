@@ -44,6 +44,20 @@ test('getConfig uses mobile Playwright by default and allows desktop mode', () =
   });
 });
 
+test('getConfig keeps the configured interval and defaults jitter to one minute, with configurable width or opt-out', () => {
+  withEnv({ REQUEST_INTERVAL_MS: '300000', REQUEST_INTERVAL_JITTER_MS: undefined }, () => {
+    const config = getConfig();
+    assert.equal(config.requestIntervalMs, 300_000);
+    assert.equal(config.requestIntervalJitterMs, 60_000);
+  });
+  withEnv({ REQUEST_INTERVAL_JITTER_MS: '30000' }, () => {
+    assert.equal(getConfig().requestIntervalJitterMs, 30_000);
+  });
+  withEnv({ REQUEST_INTERVAL_JITTER_MS: '0' }, () => {
+    assert.equal(getConfig().requestIntervalJitterMs, 0);
+  });
+});
+
 test('getConfig enables legacy DOM fallback scrape when env is true', () => {
   withEnv({ ENABLE_LEGACY_DOM_FALLBACK_SCRAPE: 'true' }, () => {
     const config = getConfig();

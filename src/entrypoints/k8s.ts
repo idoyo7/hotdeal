@@ -200,6 +200,7 @@ const main = async (): Promise<void> => {
 
           const pollOptions = {
             intervalMs: config.requestIntervalMs,
+            intervalJitterMs: config.requestIntervalJitterMs,
             maxPagesPerPoll,
             maxItemsPerPoll,
             pollOnce: config.pollOnce,
@@ -282,6 +283,11 @@ const main = async (): Promise<void> => {
           event: 'monitor.poll.cooldown',
           waitMs,
           consecutiveBlocked: pollLoopState.consecutiveBlocked,
+        });
+      } else if (config.requestIntervalJitterMs > 0) {
+        logger.info({
+          event: 'monitor.poll.scheduled',
+          waitMs,
         });
       }
       if (isCurrentLeader()) {

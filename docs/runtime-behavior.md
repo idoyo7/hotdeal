@@ -5,7 +5,10 @@
 
 ## 1) 실행 주기와 수집 범위
 
-- 기본 폴링 주기: `REQUEST_INTERVAL_MS=180000` (3분)
+- 운영 폴링 대기: `REQUEST_INTERVAL_MS=300000`, `REQUEST_INTERVAL_JITTER_MS=60000` (5분 ±1분)
+- 수집 완료 후 매번 4~6분에서 균등하게 선택해 대기하며, 평균 대기는 5분입니다.
+  수집 시작 간격에는 수집에 걸린 시간도 더해집니다. `monitor.poll.scheduled.waitMs`에서 실제 대기를 확인합니다.
+  차단 시에는 랜덤 대기 대신 기존 차단 쿨다운을 적용합니다.
 - 첫 실행(시작 직후):
   - `STARTUP_MAX_PAGES_PER_POLL=8`
   - `STARTUP_MAX_ITEMS_PER_POLL=120`

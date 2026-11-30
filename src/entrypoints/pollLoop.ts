@@ -90,7 +90,8 @@ export const nextPollLoopStateOnFailure = (
  */
 /**
  * 다음 폴까지 대기 시간. 직전 폴이 차단이면 base * 2^(연속차단-1) 을 max 로 캡한
- * 쿨다운을, 아니면 요청 주기(+jitter)를 쓴다. random 은 테스트용 주입점.
+ * 쿨다운을, 아니면 요청 주기 ± jitter의 균등 분포를 쓴다. random 은 테스트용 주입점.
+ * 수집 완료 후 기다리는 시간이므로 수집에 걸린 시간은 별도다.
  */
 export const computeNextWaitMs = (
   state: PollLoopState,
@@ -107,8 +108,13 @@ export const computeNextWaitMs = (
     const exponent = Math.min(blockedCount - 1, 30);
     return Math.min(config.blockCooldownBaseMs * 2 ** exponent, config.blockCooldownMaxMs);
   }
-  const jitter = Math.max(0, config.requestIntervalJitterMs ?? 0);
-  return config.requestIntervalMs + Math.floor(random() * jitter);
+  const interval = Math.max(1_000, config.requestIntervalMs);
+  // 잘못된 설정으로 대기 없이 반복하지 않게 최소 1초를 확보하면서 중심값을 유지한다.
+  const jitter = Math.min(Math.max(0, config.requestIntervalJitterMs ?? 0), interval - 1_000);
+  if (jitter === 0) {
+    return interval;
+  }
+  return interval + Math.floor(random() * (2 * jitter + 1)) - jitter;
 };
 
 /**

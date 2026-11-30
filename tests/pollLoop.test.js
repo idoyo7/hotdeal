@@ -208,13 +208,47 @@ test('computeNextWaitMs: 비차단 실패는 연속 차단 카운터를 리셋�
   assert.equal(computeNextWaitMs(state, waitConfig), 1000);
 });
 
-test('computeNextWaitMs: 주기 jitter 를 더한다', () => {
-  const wait = computeNextWaitMs(
-    { consecutiveFailures: 0 },
-    { ...waitConfig, requestIntervalJitterMs: 500 },
-    () => 0.5
-  );
-  assert.equal(wait, 1250);
+test('computeNextWaitMs: 5분 ±1분으로 매번 새 대기 시간을 뽑는다', () => {
+  const config = { ...waitConfig, requestIntervalMs: 300_000, requestIntervalJitterMs: 60_000 };
+  const samples = [0, 0.225, 0.5, 0.775, 1 - Number.EPSILON];
+  const random = () => samples.shift();
+  const waits = Array.from({ length: 5 }, () => computeNextWaitMs({ consecutiveFailures: 0 }, config, random));
+  assert.deepEqual(waits, [240_000, 267_000, 300_000, 333_000, 360_000]);
+  assert.equal(waits.reduce((sum, wait) => sum + wait, 0) / waits.length, 300_000);
+  assert.equal(samples.length, 0);
+});
+
+test('computeNextWaitMs: jitter가 없거나 음수면 고정 주기를 쓴다', () => {
+  for (const requestIntervalJitterMs of [undefined, 0, -60_000]) {
+    assert.equal(computeNextWaitMs(
+      { consecutiveFailures: 0 },
+      { ...waitConfig, requestIntervalMs: 300_000, requestIntervalJitterMs },
+      () => { throw new Error('random must not be called'); }
+    ), 300_000);
+  }
+});
+
+test('computeNextWaitMs: 과도한 jitter도 최소 1초 대기와 대칭 범위를 보장한다', () => {
+  const config = { ...waitConfig, requestIntervalMs: 300_000, requestIntervalJitterMs: 900_000 };
+  assert.equal(computeNextWaitMs({ consecutiveFailures: 0 }, config, () => 0), 1_000);
+  assert.equal(computeNextWaitMs({ consecutiveFailures: 0 }, config, () => 0.5), 300_000);
+  assert.equal(computeNextWaitMs({ consecutiveFailures: 0 }, config, () => 1 - Number.EPSILON), 599_000);
+  for (const requestIntervalMs of [0, -1_000, 500]) {
+    assert.equal(computeNextWaitMs({ consecutiveFailures: 0 }, { ...config, requestIntervalMs }, () => 0), 1_000);
+  }
+});
+
+test('computeNextWaitMs: jitter가 켜져도 차단 후 쿨다운은 줄이지 않는다', () => {
+  const config = { ...waitConfig, requestIntervalMs: 300_000, requestIntervalJitterMs: 60_000 };
+  let state = { consecutiveFailures: 0 };
+  const waits = [];
+  for (let i = 0; i < 5; i++) {
+    state = nextPollLoopStateOnFailure(state, 5, true).state;
+    waits.push(computeNextWaitMs(state, config, () => { throw new Error('random must not be called'); }));
+  }
+  assert.deepEqual(waits, [600_000, 1_200_000, 2_400_000, 3_600_000, 3_600_000]);
+  state = nextPollLoopStateOnSuccess(state).state;
+  assert.equal(computeNextWaitMs(state, config, () => 0), 240_000);
 });
 
 test('runPollAttempt: AntiBotBlockedError 는 차단 상태로 기록된다', async () => {

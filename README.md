@@ -93,7 +93,7 @@ npm run docker:test
 | `CRAWL_MODE` | `playwright` / `auto` / `http` (기본 `playwright`) |
 | `ALERT_KEYWORDS` | 콤마 구분 키워드 (기본: `삼다수,요기요`) |
 | `REQUEST_INTERVAL_MS` | 조회 주기 (밀리초, 기본: `180000`) |
-| `REQUEST_INTERVAL_JITTER_MS` | 조회 주기에 0~N ms 무작위 지연 추가 (기본: `0`) |
+| `REQUEST_INTERVAL_JITTER_MS` | 수집 완료 후 대기 시간을 조회 주기 ±N ms에서 균등 추출 (기본: `60000`, `0`이면 고정 주기). `300000` 주기와 `60000` jitter는 4~6분, 평균 5분. 차단 쿨다운에는 미적용 |
 | `REQUEST_DELAY_MS` | 한 사이클 안에서 요청 사이 기본 지연 (밀리초, 기본: `1500`) |
 | `REQUEST_DELAY_JITTER_MS` | 요청 사이 지연에 더하는 무작위 0~N ms (기본: `1000`) |
 | `ABORT_ON_BLOCK` | 안티봇 차단 감지 시 해당 사이클을 즉시 중단 (기본: `true`) |
@@ -146,6 +146,13 @@ Playwright는 기본적으로 로그인 없이 Android Chrome 모바일 설정�
 요청마다 User-Agent를 바꾸지 않으며, 성공한 요청의 쿠키는 같은 기기 설정에서 재사용합니다.
 모바일 에뮬레이션은 실제 휴대폰이나 이동통신망 접속으로 전환하는 기능이 아니므로 서버 IP는 그대로이고,
 차단 해제를 보장하지 않습니다. 차단 시 중단 및 쿨다운 설정은 계속 적용됩니다.
+
+`REQUEST_INTERVAL_JITTER_MS`는 기존의 0~N 추가 지연에서 ±N 대칭 범위로 변경됐습니다.
+미설정 시 기본 랜덤 폭도 `0`에서 `60000`(±1분)으로 변경됐습니다.
+예제 설정은 `REQUEST_INTERVAL_MS=300000`, `REQUEST_INTERVAL_JITTER_MS=60000`이며,
+수집 완료 후 다음 수집까지 매번 4~6분을 기다립니다. 수집 시작 간격에는 수집에 걸린 시간도 더해집니다.
+랜덤 폭이 너무 크면 최소 1초 대기를 확보하도록 폭을 줄이며, `monitor.poll.scheduled.waitMs` 로그에서
+실제로 선택된 대기 시간을 확인할 수 있습니다.
 
 ## Kubernetes 배포
 
