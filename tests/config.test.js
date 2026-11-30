@@ -35,6 +35,15 @@ test('getConfig disables legacy DOM fallback scrape by default', () => {
   });
 });
 
+test('getConfig uses mobile Playwright by default and allows desktop mode', () => {
+  withEnv({ PLAYWRIGHT_MOBILE: undefined }, () => {
+    assert.equal(getConfig().playwrightMobile, true);
+  });
+  withEnv({ PLAYWRIGHT_MOBILE: 'false' }, () => {
+    assert.equal(getConfig().playwrightMobile, false);
+  });
+});
+
 test('getConfig enables legacy DOM fallback scrape when env is true', () => {
   withEnv({ ENABLE_LEGACY_DOM_FALLBACK_SCRAPE: 'true' }, () => {
     const config = getConfig();

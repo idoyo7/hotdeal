@@ -1520,7 +1520,7 @@ test('blocked boards (aborted or not) do not increment the board failure counter
 // --- 리소스 차단 해제 / 진단 로그 ---
 // 컨텍스트 옵션·route 핸들러·page 이벤트 핸들러를 붙잡는 가짜 브라우저.
 const recordingBrowser = ({ status, content, cookies = async () => [] }) => {
-  const rec = { contextOptions: [], routeHandler: undefined, pageHandlers: {}, emitNav: undefined };
+  const rec = { contextOptions: [], addedCookies: [], routeHandler: undefined, pageHandlers: {}, emitNav: undefined };
   const mainFrame = {};
   const browser = {
     isConnected: () => true,
@@ -1528,7 +1528,7 @@ const recordingBrowser = ({ status, content, cookies = async () => [] }) => {
     newContext: async (options) => {
       rec.contextOptions.push(options);
       return {
-        addCookies: async () => {},
+        addCookies: async (value) => { rec.addedCookies.push(value); },
         route: async (_pattern, handler) => { rec.routeHandler = handler; },
         cookies,
         close: async () => {},
@@ -1602,6 +1602,93 @@ const runRecording = async (opts, configOverrides = {}) => {
     __testing.resetBrowser();
   }
 };
+
+test('모바일 기본 설정: 페이지·폴링이 바뀌어도 Android 설정과 익명 쿠키를 유지한다', async () => {
+  const cookies = [{ name: 'visitor', value: 'anonymous', domain: '.fmkorea.com', path: '/' }];
+  let nextId = 8200000;
+  const { browser, rec } = recordingBrowser({
+    status: 200,
+    content: async () => POSTS_HTML(nextId++, '모바일'),
+    cookies: async () => cookies,
+  });
+  const config = pwConfig({ playwrightNavigationTimeoutMs: 500, maxPagesPerPoll: 2 });
+  __testing.installBrowser(browser, config);
+  try {
+    for (let poll = 0; poll < 2; poll++) {
+      const { result } = await captureLog(() => fetchLatestPosts(config));
+      assert.equal(result.posts.length, 2);
+      assert.equal(result.blocked, false);
+    }
+    assert.equal(rec.contextOptions.length, 4);
+    for (const options of rec.contextOptions) {
+      assert.match(options.userAgent, /Android.*Pixel 7.*Chrome\/.*Mobile/);
+      assert.equal(options.userAgent, rec.contextOptions[0].userAgent);
+      assert.equal(options.isMobile, true);
+      assert.equal(options.hasTouch, true);
+      assert.ok(options.viewport.width < 500);
+      assert.ok(options.deviceScaleFactor > 1);
+    }
+    assert.deepEqual(rec.addedCookies, [cookies, cookies, cookies]);
+
+    // UA가 우연히 같아도 데스크톱 설정에 모바일 쿠키를 넣지 않는다.
+    await captureLog(() => fetchLatestPosts({
+      ...config,
+      playwrightMobile: false,
+      userAgent: rec.contextOptions[0].userAgent,
+      maxPagesPerPoll: 1,
+    }));
+    assert.equal(rec.addedCookies.length, 3);
+  } finally {
+    __testing.resetBrowser();
+  }
+});
+
+test('데스크톱 설정에서는 여러 페이지에 USER_AGENT를 고정하고 데스크톱 화면을 사용한다', async () => {
+  const { rec, result } = await runRecording(
+    { status: 200, content: async () => POSTS_HTML(8200010, '데스크톱') },
+    { playwrightMobile: false, userAgent: 'custom-desktop-agent', maxPagesPerPoll: 2 }
+  );
+  assert.equal(result.blocked, false);
+  assert.equal(rec.contextOptions.length, 2);
+  for (const options of rec.contextOptions) {
+    assert.equal(options.userAgent, 'custom-desktop-agent');
+    assert.deepEqual(options.viewport, { width: 1366, height: 768 });
+    assert.notEqual(options.isMobile, true);
+    assert.notEqual(options.hasTouch, true);
+  }
+});
+
+test('모바일 모드에서도 쿠키 재사용을 끌 수 있다', async () => {
+  const { rec, result } = await runRecording(
+    {
+      status: 200,
+      content: async () => POSTS_HTML(8200020, '모바일'),
+      cookies: async () => [{ name: 'visitor', value: '1', domain: '.fmkorea.com', path: '/' }],
+    },
+    { playwrightMobile: true, playwrightPersistCookies: false, maxPagesPerPoll: 2 }
+  );
+  assert.equal(result.blocked, false);
+  assert.equal(rec.contextOptions.length, 2);
+  assert.deepEqual(rec.addedCookies, []);
+});
+
+test('HTTP 모드에서도 페이지마다 User-Agent를 바꾸지 않는다', async () => {
+  const originalFetch = globalThis.fetch;
+  const userAgents = [];
+  globalThis.fetch = async (_url, options) => {
+    userAgents.push(options.headers['User-Agent']);
+    return new Response(POSTS_HTML(8200030, 'HTTP'), { status: 200 });
+  };
+  try {
+    await captureLog(() => fetchLatestPosts(baseTestConfig(
+      ['https://www.fmkorea.com/hotdeal'],
+      { maxPagesPerPoll: 2, userAgent: 'fixed-http-agent' }
+    )));
+    assert.deepEqual(userAgents, ['fixed-http-agent', 'fixed-http-agent']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test('route 핸들러: 메인 문서가 200 이면 image 를 abort', async () => {
   const { rec } = await runRecording({ status: 200, content: async () => POSTS_HTML(8100003, '정상') });

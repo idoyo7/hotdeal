@@ -94,6 +94,7 @@ export type MonitoringConfig = {
   playwrightWsEndpoint?: string;
   playwrightExecutablePath?: string;
   playwrightHeadless: boolean;
+  playwrightMobile: boolean;
   playwrightNavigationTimeoutMs: number;
   playwrightWaitAfterLoadMs: number;
   playwrightChallengeWaitMs: number;
@@ -302,6 +303,7 @@ export const getConfig = () => {
   const playwrightWsEndpoint = getEnv('PLAYWRIGHT_WS_ENDPOINT');
   const playwrightExecutablePath = getEnv('PLAYWRIGHT_EXECUTABLE_PATH');
   const playwrightHeadless = toBoolean(getEnv('PLAYWRIGHT_HEADLESS'), true);
+  const playwrightMobile = toBoolean(getEnv('PLAYWRIGHT_MOBILE'), true);
   const playwrightNavigationTimeoutMs = toInt(getEnv('PLAYWRIGHT_NAV_TIMEOUT_MS'), requestTimeoutMs);
   const playwrightWaitAfterLoadMs = toInt(getEnv('PLAYWRIGHT_WAIT_AFTER_LOAD_MS'), 900);
   // 대기형 챌린지("잠깐 기다리세요") 통과를 기다리는 최대 시간. 0이면 기다리지 않고 즉시 blocked.
@@ -374,6 +376,7 @@ export const getConfig = () => {
     playwrightWsEndpoint,
     playwrightExecutablePath,
     playwrightHeadless,
+    playwrightMobile,
     playwrightNavigationTimeoutMs,
     playwrightWaitAfterLoadMs,
     playwrightChallengeWaitMs,

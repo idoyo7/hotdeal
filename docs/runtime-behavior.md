@@ -53,9 +53,14 @@
 
 - 모바일/데스크톱 미러 URL 후보 자동 시도
 - `ddosCheckOnly=1` 후보 URL 추가 시도
-- User-Agent 후보 순환
+- User-Agent 고정: 모바일 Playwright는 Pixel 7(Android Chrome) 프리셋, HTTP/데스크톱은 `USER_AGENT` 사용
+- `PLAYWRIGHT_MOBILE=true`(기본): 모바일 UA·화면·배율·터치 설정을 함께 적용, 계정 로그인 없음
+- 성공한 요청의 쿠키를 기기 설정·UA별로 메모리에 보관해 재사용(브라우저/프로세스 재시작 시 초기화)
 - Playwright context에서 locale/timezone/header 적용
 - 이미지/미디어/폰트 리소스 차단으로 로딩 부담 완화
+
+모바일 에뮬레이션은 서버의 접속 IP를 바꾸지 않으며 차단 해제를 보장하지 않습니다.
+`ABORT_ON_BLOCK=true`이면 차단 감지 후 남은 후보 요청을 중단하고, 다음 주기까지 쿨다운을 적용합니다.
 
 ## 6) 로그 레벨
 

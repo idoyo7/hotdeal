@@ -12,8 +12,7 @@ const BROWSER_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24시간마다 브라우저 �
 
 // 챌린지 통과 쿠키 보관소. 요청마다 새 컨텍스트를 쓰므로(격리·메모리 누수 방지) 성공한
 // 요청의 쿠키를 여기 두었다가 다음 newContext 에 addCookies 로 넣는다.
-// UA별로 따로 보관한다: userAgents 가 요청마다 순환하는데 Akamai 류 쿠키(ak_bmsc 등)는
-// 발급 시점의 UA/핑거프린트에 묶일 수 있어, 섞으면 오히려 불일치로 의심받을 수 있다.
+// 모바일/데스크톱 설정과 실제 UA별로 따로 보관해 서로 다른 기기 설정의 쿠키를 섞지 않는다.
 // 브라우저가 내려갈 때(만료·disconnected·설정 변경·close)는 같이 비운다 — 새 브라우저는
 // 새 세션으로 시작하는 게 일관되고, 챌린지를 다시 만나도 대기로 통과한다.
 type StoredCookie = Parameters<Awaited<ReturnType<Browser['newContext']>>['addCookies']>[0][number];
@@ -158,12 +157,6 @@ const MAX_PARENT_DEPTH = 4;
 // 그대로 되돌려주면 이 문자열 하나만으로 차단 오탐이 난다. 실제 안티봇 페이지는
 // 항상 한글 차단 문구를 동반하므로 그 문구만 신호로 남긴다.
 const ANTI_BOT_MARKERS = ['에펨코리아 보안 시스템', '수동 접속 갱신'];
-
-const DEFAULT_USER_AGENTS = [
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
-  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1',
-];
 
 const toIso = (value: Date): string => value.toISOString();
 
@@ -967,21 +960,27 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
   let context: Awaited<ReturnType<Browser['newContext']>> | undefined;
 
   try {
+    const mobile = config.playwrightMobile !== false;
+    // Chromium과 맞는 Android 프리셋의 UA·화면·배율·터치 설정을 함께 적용한다.
+    const device = mobile ? (await import('playwright-core')).devices['Pixel 7'] : undefined;
+    userAgent = device?.userAgent ?? userAgent;
+    const cookieKey = JSON.stringify({ mobile, userAgent });
     const browser = await getSharedBrowser(config);
     progress.browser = browser;
 
     context = await browser.newContext({
+      viewport: { width: 1366, height: 768 },
+      ...device,
       userAgent,
       locale: 'ko-KR',
       timezoneId: 'Asia/Seoul',
-      viewport: { width: 1366, height: 768 },
       extraHTTPHeaders: {
         'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.5',
       },
     });
 
     const persistCookies = config.playwrightPersistCookies !== false;
-    const storedCookies = persistCookies ? cookieJar.get(userAgent) : undefined;
+    const storedCookies = persistCookies ? cookieJar.get(cookieKey) : undefined;
     if (storedCookies && storedCookies.length > 0) {
       await context.addCookies(storedCookies).catch(() => {});
     }
@@ -1164,7 +1163,7 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
           'context.cookies'
         );
         if (cookies.length > 0 && sharedBrowser === browser) {
-          cookieJar.set(userAgent, cookies);
+          cookieJar.set(cookieKey, cookies);
         }
       } catch {
         // 쿠키 보관 실패는 요청 결과에 영향 없음
@@ -1499,13 +1498,10 @@ const fetchFromBoardSource = async (
   boardUrl: string,
   config: AppConfig,
   seen: Set<string>,
-  userAgents: string[],
-  attemptOffset: number,
   pacer: RequestPacer
 ): Promise<{
   posts: HotdealPost[];
   attempts: string[];
-  nextOffset: number;
   usedMirror: boolean;
   blocked: boolean;
   aborted: boolean;
@@ -1526,7 +1522,6 @@ const fetchFromBoardSource = async (
     boardUrl,
     ...(config.boardMirrorFallback === false ? [] : deriveBoardMirrors(boardUrl)),
   ]);
-  let attemptIndex = attemptOffset;
   let usedMirror = false;
   let blocked = false;
 
@@ -1541,11 +1536,8 @@ const fetchFromBoardSource = async (
       for (const candidateUrl of urlCandidates) {
         const requestSummary = `${activeBoardUrl}${candidateUrl === activeBoardUrl ? '' : ` -> ${candidateUrl}`}`;
 
-        const userAgent = userAgents[attemptIndex % userAgents.length] ?? config.userAgent;
-        attemptIndex += 1;
-
         await paceRequest(pacer, config);
-        const fetched = await fetchCandidateBody(candidateUrl, activeBoardUrl, userAgent, config);
+        const fetched = await fetchCandidateBody(candidateUrl, activeBoardUrl, config.userAgent, config);
         if (fetched.blocked) {
           blocked = true;
         }
@@ -1557,14 +1549,14 @@ const fetchFromBoardSource = async (
         // 시도마다 마감(수십 초~분)을 다 쓰며 요청만 늘리는 것을 막는다 — 분류만 차단 abort 와 다르다.
         if (fetched.deadlineExceeded) {
           return {
-            posts, attempts, nextOffset: attemptIndex, usedMirror, blocked, aborted: false, technicalAbort: true,
+            posts, attempts, usedMirror, blocked, aborted: false, technicalAbort: true,
             parsedCount, failed: false,
           };
         }
 
         // 차단되면 남은 후보·페이지·미러를 더 두드리지 않고 즉시 중단한다.
         if (fetched.blocked && config.abortOnBlock) {
-          return { posts, attempts, nextOffset: attemptIndex, usedMirror, blocked, aborted: true, parsedCount, failed: false };
+          return { posts, attempts, usedMirror, blocked, aborted: true, parsedCount, failed: false };
         }
 
         if (!fetched.body) {
@@ -1621,7 +1613,7 @@ const fetchFromBoardSource = async (
 
   // blocked 인데 abortOnBlock=false 라 중단 없이 끝난 경우도 원인이 차단이므로 fetch 실패로 세지 않는다.
   const failed = parsedCount === 0 && !blocked;
-  return { posts, attempts, nextOffset: attemptIndex, usedMirror, blocked, aborted: false, parsedCount, failed };
+  return { posts, attempts, usedMirror, blocked, aborted: false, parsedCount, failed };
 };
 
 // 보드별 결과를 라운드로빈으로 섞는다 — 순차 하드컷(ceil(limit/N))은 뒤에
@@ -1677,8 +1669,6 @@ export const fetchLatestPosts = async (config: AppConfig): Promise<FetchLatestRe
   const allAttempts: string[] = [];
   const boardPosts: HotdealPost[][] = [];
   const seen = new Set<string>();
-  const userAgents = [...new Set([config.userAgent, ...DEFAULT_USER_AGENTS])];
-  let attemptIndex = 0;
   const boardCount = config.boardUrls.length;
   let totalFetched = 0;
   const pacer: RequestPacer = { requestCount: 0 };
@@ -1689,16 +1679,13 @@ export const fetchLatestPosts = async (config: AppConfig): Promise<FetchLatestRe
   for (let index = 0; index < boardCount; index += 1) {
     const boardUrl = config.boardUrls[index]!;
     const boardStartedAt = Date.now();
-    const { posts, attempts, nextOffset, usedMirror, blocked, aborted, technicalAbort, parsedCount, failed } = await fetchFromBoardSource(
+    const { posts, attempts, usedMirror, blocked, aborted, technicalAbort, parsedCount, failed } = await fetchFromBoardSource(
       boardUrl,
       config,
       seen,
-      userAgents,
-      attemptIndex,
       pacer
     );
 
-    attemptIndex = nextOffset;
     allAttempts.push(...attempts);
     totalFetched += posts.length;
     boardPosts.push(posts);
