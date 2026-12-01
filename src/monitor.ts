@@ -1,5 +1,5 @@
 import { load, type CheerioAPI } from 'cheerio';
-import type { Browser } from 'playwright-core';
+import type { Browser, BrowserContext, Page } from 'playwright-core';
 import { AppConfig } from './config.js';
 import { HotdealPost } from './types.js';
 import { logger } from './logger.js';
@@ -10,16 +10,10 @@ let sharedBrowserConfig: string | undefined;
 let sharedBrowserCreatedAt = 0;
 const BROWSER_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24시간마다 브라우저 재생성
 
-// 챌린지 통과 쿠키 보관소. 요청마다 새 컨텍스트를 쓰므로(격리·메모리 누수 방지) 성공한
-// 요청의 쿠키를 여기 두었다가 다음 newContext 에 addCookies 로 넣는다.
-// 모바일/데스크톱 설정과 실제 UA별로 따로 보관해 서로 다른 기기 설정의 쿠키를 섞지 않는다.
-// 브라우저가 내려갈 때(만료·disconnected·설정 변경·close)는 같이 비운다 — 새 브라우저는
-// 새 세션으로 시작하는 게 일관되고, 챌린지를 다시 만나도 대기로 통과한다.
-type StoredCookie = Parameters<Awaited<ReturnType<Browser['newContext']>>['addCookies']>[0][number];
-const cookieJar = new Map<string, StoredCookie[]>();
-export const clearCookieJar = (): void => {
-  cookieJar.clear();
-};
+// 같은 기기 설정에서는 컨텍스트를 유지해 쿠키·localStorage·IndexedDB·HTTP 캐시를 이어 쓴다.
+// 요청이 끝나면 탭만 닫는다. 차단 응답의 쿠키 갱신/삭제도 브라우저가 그대로 관리한다.
+// 브라우저 교체·종료 시 컨텍스트도 함께 폐기하며 디스크에는 저장하지 않는다.
+const browserContexts = new Map<string, BrowserContext>();
 
 const getBrowserConfigKey = (config: AppConfig): string =>
   JSON.stringify({
@@ -40,7 +34,7 @@ const getSharedBrowser = async (config: AppConfig): Promise<Browser> => {
     await sharedBrowser.close().catch(() => {});
     sharedBrowser = undefined;
   }
-  clearCookieJar();
+  browserContexts.clear();
 
   const mod = await import('playwright-core');
   const chromium = mod.chromium;
@@ -83,7 +77,7 @@ const getSharedBrowser = async (config: AppConfig): Promise<Browser> => {
     sharedBrowser = undefined;
     sharedBrowserConfig = undefined;
     sharedBrowserCreatedAt = 0;
-    clearCookieJar();
+    browserContexts.clear();
   });
 
   return launched;
@@ -91,11 +85,11 @@ const getSharedBrowser = async (config: AppConfig): Promise<Browser> => {
 
 /**
  * 응답 없는 브라우저를 버린다: 참조를 즉시 비워 다음 요청이 새로 만들게 하고,
- * 쿠키 캐시도 비운다. close 는 기다리지 않고(멈출 수 있음) 실패는 무시한다.
+ * 세션 참조도 비운다. close 는 기다리지 않고(멈출 수 있음) 실패는 무시한다.
  */
 const discardSharedBrowser = (target?: Browser): void => {
   // 시도가 시작할 때 쓴 브라우저(target)가 이미 교체됐다면 그 옛 브라우저만 닫는다 —
-  // 새 공유 브라우저와 쿠키 캐시는 옛 시도의 늦은 실패에 휘둘리면 안 된다.
+  // 새 공유 브라우저와 세션은 옛 시도의 늦은 실패에 휘둘리면 안 된다.
   if (target && target !== sharedBrowser) {
     void target.close().catch(() => {});
     return;
@@ -104,7 +98,7 @@ const discardSharedBrowser = (target?: Browser): void => {
   sharedBrowser = undefined;
   sharedBrowserConfig = undefined;
   sharedBrowserCreatedAt = 0;
-  clearCookieJar();
+  browserContexts.clear();
   if (browser) {
     void browser.close().catch(() => {});
   }
@@ -142,7 +136,7 @@ export const raceWithDeadline = <T>(promise: Promise<T>, ms: number, label: stri
 };
 
 export const closeSharedBrowser = async (): Promise<void> => {
-  clearCookieJar();
+  browserContexts.clear();
   if (sharedBrowser) {
     await sharedBrowser.close().catch(() => {});
     sharedBrowser = undefined;
@@ -722,7 +716,7 @@ type PlaywrightFetchResult = {
 
 // 시도 중 관측한 사실. 마감 초과를 어떻게 분류할지의 근거다.
 // - sawMarker: 차단 증거(마커를 읽었거나 goto 가 차단 상태코드를 받음). 챌린지 통과나 정상 본문 확보 시 해제.
-// - body: 마커 없는 정상 본문을 이미 확보했다면 그 본문. 이후 쿠키/정리 단계의 마감은 결과를 바꾸지 않는다.
+// - body: 마커 없는 정상 본문을 이미 확보했다면 그 본문. 이후 정리 단계의 마감은 결과를 바꾸지 않는다.
 // - deadlineAt: 이 시도의 절대 마감 시각(epoch ms). 진단 수집이 남은 시간을 넘지 않게 하는 근거.
 type PlaywrightAttemptProgress = { sawMarker: boolean; body?: string; browser?: Browser; deadlineAt?: number };
 
@@ -768,7 +762,7 @@ export const __testing = {
 
 /**
  * 시도 전체가 유한 시간 안에 끝나도록 감싼다. 마감을 넘기면 브라우저가 멈춘 것으로 보고
- * 공유 브라우저와 쿠키 캐시를 버린 뒤 돌려준다. 차단 마커를 읽은 뒤의 마감이면 blocked(차단 증거),
+ * 공유 브라우저와 세션을 버린 뒤 돌려준다. 차단 마커를 읽은 뒤의 마감이면 blocked(차단 증거),
  * 마커를 한 번도 못 봤으면 blocked 가 아닌 기술적 실패(deadlineExceeded) — 브라우저가 죽은 장애를
  * "기다리면 풀리는 anti-bot 차단"으로 오분류하면 쿨다운만 늘고 readiness/알람이 놓친다(리더 Lease 는 폴 루프가 멈춰도
  * 계속 갱신되므로, 여기서 끝내지 못하면 아무도 승계하지 못한다).
@@ -957,37 +951,55 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
   config,
   progress
 ): Promise<PlaywrightFetchResult> => {
-  let context: Awaited<ReturnType<Browser['newContext']>> | undefined;
+  let context: BrowserContext | undefined;
+  let page: Page | undefined;
+  // 기존 설정 이름을 유지한다. true이면 쿠키뿐 아니라 컨텍스트의 저장소·캐시도 재사용한다.
+  const persistSession = config.playwrightPersistCookies !== false;
 
   try {
     const mobile = config.playwrightMobile !== false;
     // Chromium과 맞는 Android 프리셋의 UA·화면·배율·터치 설정을 함께 적용한다.
     const device = mobile ? (await import('playwright-core')).devices['Pixel 7'] : undefined;
-    userAgent = device?.userAgent ?? userAgent;
-    const cookieKey = JSON.stringify({ mobile, userAgent });
     const browser = await getSharedBrowser(config);
     progress.browser = browser;
-
-    context = await browser.newContext({
-      viewport: { width: 1366, height: 768 },
-      ...device,
-      userAgent,
-      locale: 'ko-KR',
-      timezoneId: 'Asia/Seoul',
-      extraHTTPHeaders: {
-        'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.5',
-      },
-    });
-
-    const persistCookies = config.playwrightPersistCookies !== false;
-    const storedCookies = persistCookies ? cookieJar.get(cookieKey) : undefined;
-    if (storedCookies && storedCookies.length > 0) {
-      await context.addCookies(storedCookies).catch(() => {});
+    // 시스템 Chromium은 Playwright 프리셋과 버전이 다를 수 있다.
+    userAgent = device
+      ? device.userAgent.replace(/Chrome\/[\d.]+/, `Chrome/${browser.version()}`)
+      : userAgent;
+    const sessionKey = JSON.stringify({ mobile, userAgent });
+    context = persistSession ? browserContexts.get(sessionKey) : undefined;
+    if (!context) {
+      context = await browser.newContext({
+        viewport: { width: 1366, height: 768 },
+        ...device,
+        userAgent,
+        locale: 'ko-KR',
+        timezoneId: 'Asia/Seoul',
+        extraHTTPHeaders: {
+          'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.5',
+        },
+      });
+      if (sharedBrowser !== browser) {
+        throw new DeadlineExceededError('browser replaced during context creation');
+      }
+      if (persistSession) {
+        const createdContext = context;
+        createdContext.on('close', () => {
+          // 원격 브라우저에서 컨텍스트만 닫힌 경우에도 다음 요청은 새 세션으로 시작한다.
+          if (browserContexts.get(sessionKey) === createdContext) {
+            browserContexts.delete(sessionKey);
+          }
+        });
+        browserContexts.set(sessionKey, context);
+      }
     }
 
-    // 평소엔 image/media/font 를 막지만, 차단·확인 페이지가 감지되면(unblock) 그 컨텍스트의 모든
-    // 요청을 통과시킨다 — 확인 페이지가 스스로 필요로 하는 리소스를 우리가 막지 않기 위해서다.
-    const observation: AttemptObservation = { resourcesUnblocked: false, abortedBeforeUnblock: 0, requests: [] };
+    // 기본은 브라우저의 리소스 로딩·캐시를 그대로 쓴다. 절약 모드를 명시한 경우에만 라우팅한다.
+    const observation: AttemptObservation = {
+      resourcesUnblocked: config.playwrightBlockResources !== true,
+      abortedBeforeUnblock: 0,
+      requests: [],
+    };
     const entries = new WeakMap<object, ObservedRequest>();
     const observe = (request: { method(): string; resourceType(): string; url(): string }): ObservedRequest | undefined => {
       try {
@@ -1012,32 +1024,35 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
       }
     };
 
-    await context.route('**/*', (route) => {
-      const request = route.request();
-      const type = request.resourceType();
-      if (!observation.resourcesUnblocked && (type === 'image' || type === 'media' || type === 'font')) {
-        const entry = observe(request);
-        if (entry) {
-          entry.abortedByMonitor = true;
+    page = await context.newPage();
+    if (config.playwrightBlockResources === true) {
+      await page.route('**/*', (route) => {
+        const request = route.request();
+        const type = request.resourceType();
+        if (!observation.resourcesUnblocked && (type === 'image' || type === 'media' || type === 'font')) {
+          const entry = observe(request);
+          if (entry) {
+            entry.abortedByMonitor = true;
+          }
+          observation.abortedBeforeUnblock += 1;
+          return route.abort();
         }
-        observation.abortedBeforeUnblock += 1;
-        void route.abort();
-        return;
-      }
 
-      observe(request);
-      void route.continue();
-    });
+        observe(request);
+        return route.continue();
+      });
+    }
 
-    const page = await context.newPage();
+    const mainFrame = page.mainFrame();
     try {
+      page.on('request', observe);
       page.on('response', (res) => {
         try {
           const entry = observe(res.request());
           if (entry) {
             entry.status = res.status();
           }
-          if (res.request().isNavigationRequest() && res.request().frame() === page.mainFrame()) {
+          if (res.request().isNavigationRequest() && res.request().frame() === mainFrame) {
             observation.lastMainStatus = res.status();
             if (BLOCK_STATUSES.has(res.status())) {
               observation.resourcesUnblocked = true;
@@ -1153,23 +1168,6 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
     }
     const blockedBy = cleared ? undefined : (marker ?? statusMarker);
 
-    // 쿠키는 이 시도가 쓴 브라우저가 아직 현재 공유 브라우저일 때만 기록한다 —
-    // 늦게 끝난 옛 브라우저의 쿠키가 새 브라우저에 주입되는 걸 막는다.
-    if (blockedBy === undefined && persistCookies) {
-      try {
-        const cookies = await raceWithDeadline(
-          context.cookies(),
-          PLAYWRIGHT_CLEANUP_TIMEOUT_MS,
-          'context.cookies'
-        );
-        if (cookies.length > 0 && sharedBrowser === browser) {
-          cookieJar.set(cookieKey, cookies);
-        }
-      } catch {
-        // 쿠키 보관 실패는 요청 결과에 영향 없음
-      }
-    }
-
     if (blockedBy !== undefined) {
       logger.warn('anti-bot block detected', {
         event: 'monitor.fetch.blocked',
@@ -1211,9 +1209,18 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
   } finally {
     if (context) {
       try {
-        await raceWithDeadline(context.close(), PLAYWRIGHT_CLEANUP_TIMEOUT_MS, 'context.close');
+        if (!persistSession) {
+          await raceWithDeadline(context.close(), PLAYWRIGHT_CLEANUP_TIMEOUT_MS, 'context.close');
+        } else if (page) {
+          // 모니터 전용 컨텍스트의 팝업도 닫아 다음 폴링 사이에 탭·백그라운드 요청이 남지 않게 한다.
+          await raceWithDeadline(
+            Promise.all(context.pages().map((tab) => tab.close())),
+            PLAYWRIGHT_CLEANUP_TIMEOUT_MS,
+            'pages.close'
+          );
+        }
       } catch {
-        // close 가 멈췄거나 실패 — 컨텍스트가 남아 새는 걸 막으려 브라우저째 버린다(그 브라우저가 아직 현재일 때만 공유 참조 폐기).
+        // 탭/컨텍스트 정리 실패 시 누수를 막으려 해당 브라우저를 버린다.
         discardSharedBrowser(progress.browser);
       }
     }
@@ -1254,6 +1261,9 @@ const fetchCandidateBody = async (
   // 브라우저가 멈춘 마감 초과는 HTTP fallback 도 시도하지 않고 바로 끝낸다(요청 증가 방지).
   if (playwright.deadlineExceeded) {
     return { notes, blocked: false, deadlineExceeded: true };
+  }
+  if (playwright.blocked && config.abortOnBlock) {
+    return { notes, blocked: true };
   }
   if (playwright.body) {
     return {

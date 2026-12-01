@@ -1023,15 +1023,30 @@ const POSTS_HTML = (id, label) =>
   `<html><body><a href="https://www.fmkorea.com/${id}">${label} 특가</a></body></html>`;
 
 const fakeBrowser = (pageFactory, { cookies = async () => [], close = async () => {} } = {}) => ({
+  version: () => '156.0.8078.114',
   isConnected: () => true,
   close: async () => {},
-  newContext: async () => ({
-    addCookies: async () => {},
-    route: async () => {},
-    newPage: async () => pageFactory(),
-    cookies,
-    close,
-  }),
+  newContext: async () => {
+    const pages = new Set();
+    return {
+      on: () => {},
+      addCookies: async () => {},
+      route: async () => {},
+      pages: () => [...pages],
+      newPage: async () => {
+        const page = {
+          on: () => {},
+          mainFrame: () => ({}),
+          close: async () => { await close(); pages.delete(page); },
+          ...pageFactory(),
+        };
+        pages.add(page);
+        return page;
+      },
+      cookies,
+      close,
+    };
+  },
 });
 
 const pwConfig = (overrides = {}) =>
@@ -1043,12 +1058,13 @@ const pwConfig = (overrides = {}) =>
     ...overrides,
   });
 
-test('챌린지 통과 뒤 쿠키 조회가 멈춰 마감돼도 차단이 아닌 정상 본문을 반환한다', async () => {
+test('챌린지 통과 뒤 탭 정리가 멈춰 마감돼도 차단이 아닌 정상 본문을 반환한다', async () => {
   let n = 0;
   const config = pwConfig({
     playwrightNavigationTimeoutMs: 500,
     playwrightChallengeWaitMs: 3000,
     abortOnBlock: true,
+    maxPagesPerPoll: 1,
   });
   __testing.installBrowser(
     fakeBrowser(
@@ -1236,50 +1252,38 @@ test('보드 2개: A 정상, B 429(마커 없음) 이면 partial(blocked:true, A
   }
 });
 
-test('옛 브라우저의 늦은 cookies()/close() 실패가 새 브라우저의 쿠키 캐시·공유 상태를 건드리지 않는다', async () => {
-  let resolveCookies;
+test('옛 브라우저의 늦은 탭 정리 실패가 새 브라우저의 세션을 건드리지 않는다', async () => {
   let rejectClose;
   const closedB = [];
-  const addedB = [];
-  const config = pwConfig({ playwrightNavigationTimeoutMs: 200, playwrightPersistCookies: true });
+  const config = pwConfig({ playwrightNavigationTimeoutMs: 200, playwrightPersistCookies: true, maxPagesPerPoll: 1 });
   const browserA = fakeBrowser(
     statusPage(200, async () => POSTS_HTML(7500001, 'A')),
     {
-      cookies: () => new Promise((resolve) => { resolveCookies = resolve; }),
       close: () => new Promise((_, reject) => { rejectClose = reject; }),
     }
   );
   __testing.installBrowser(browserA, config);
   __testing.setAttemptSlackMs(50);
   try {
-    // 시도 1: 정상 본문을 읽은 뒤 쿠키 조회가 멈춰 전체 마감 -> 정상 본문 반환, A 폐기
+    // 시도 1: 정상 본문을 읽은 뒤 탭 정리가 멈춰 전체 마감 -> 정상 본문 반환, A 폐기
     const first = await captureLog(() => fetchLatestPosts(config)).then((r) => r.result);
     assert.equal(first.posts.length, 1);
 
     // 새 브라우저 B 가 현재 공유 브라우저가 된다
-    const browserB = {
-      isConnected: () => true,
-      close: async () => { closedB.push(true); },
-      newContext: async () => ({
-        addCookies: async (c) => { addedB.push(c); },
-        route: async () => {},
-        newPage: async () => statusPage(200, async () => POSTS_HTML(7500002, 'B'))(),
-        cookies: async () => [],
-        close: async () => {},
-      }),
-    };
+    const { browser: browserB, rec } = recordingBrowser({ status: 200, content: async () => POSTS_HTML(7500002, 'B') });
+    browserB.close = async () => { closedB.push(true); };
     __testing.installBrowser(browserB, config);
+    const second = await captureLog(() => fetchLatestPosts(config)).then((r) => r.result);
+    assert.equal(second.posts.length, 1);
 
-    // 옛 A 의 늦은 완료/실패
-    resolveCookies([{ name: 'a_cookie', value: '1', domain: '.fmkorea.com', path: '/' }]);
-    await new Promise((r) => setTimeout(r, 20));
+    // 옛 A 의 늦은 실패
     rejectClose(new Error('late close failure'));
     await new Promise((r) => setTimeout(r, 20));
 
     assert.equal(closedB.length, 0, 'B 가 폐기되면 안 된다');
-    const second = await captureLog(() => fetchLatestPosts(config)).then((r) => r.result);
-    assert.equal(second.posts.length, 1);
-    assert.equal(addedB.length, 0, 'A 의 쿠키가 B 에 주입되면 안 된다');
+    const third = await captureLog(() => fetchLatestPosts(config)).then((r) => r.result);
+    assert.equal(third.posts.length, 1);
+    assert.equal(rec.contextOptions.length, 1, 'B 의 세션이 유지되어야 한다');
   } finally {
     __testing.setAttemptSlackMs(20_000);
     __testing.resetBrowser();
@@ -1519,51 +1523,63 @@ test('blocked boards (aborted or not) do not increment the board failure counter
 
 // --- 리소스 차단 해제 / 진단 로그 ---
 // 컨텍스트 옵션·route 핸들러·page 이벤트 핸들러를 붙잡는 가짜 브라우저.
-const recordingBrowser = ({ status, content, cookies = async () => [] }) => {
-  const rec = { contextOptions: [], addedCookies: [], routeHandler: undefined, pageHandlers: {}, emitNav: undefined };
+const recordingBrowser = ({ status, content, cookies = async () => [], version = '156.0.8078.114' }) => {
+  const rec = { contextOptions: [], contextHandlers: [], addedCookies: [], closedPages: 0, closedContexts: 0, routeHandler: undefined, pageHandlers: {}, emitNav: undefined };
   const mainFrame = {};
   const browser = {
+    version: () => version,
     isConnected: () => true,
     close: async () => {},
     newContext: async (options) => {
       rec.contextOptions.push(options);
+      const handlers = {};
+      const pages = new Set();
+      rec.contextHandlers.push(handlers);
       return {
+        on: (name, handler) => { handlers[name] = handler; },
         addCookies: async (value) => { rec.addedCookies.push(value); },
         route: async (_pattern, handler) => { rec.routeHandler = handler; },
         cookies,
-        close: async () => {},
-        newPage: async () => ({
-          on: (name, handler) => { rec.pageHandlers[name] = handler; },
-          mainFrame: () => mainFrame,
-          url: () => 'https://www.fmkorea.com/final',
-          goto: async () => {
-            rec.emitNav = (navStatus) =>
+        pages: () => [...pages],
+        close: async () => { rec.closedContexts++; handlers.close?.(); },
+        newPage: async () => {
+          const page = {
+            route: async (_pattern, handler) => { rec.routeHandler = handler; },
+            close: async () => { rec.closedPages++; pages.delete(page); },
+            on: (name, handler) => { rec.pageHandlers[name] = handler; },
+            mainFrame: () => mainFrame,
+            url: () => 'https://www.fmkorea.com/final',
+            goto: async () => {
+              rec.emitNav = (navStatus) =>
+                rec.pageHandlers.response?.({
+                  status: () => navStatus,
+                  request: () => ({
+                    isNavigationRequest: () => true,
+                    frame: () => mainFrame,
+                    method: () => 'GET',
+                    resourceType: () => 'document',
+                    url: () => 'https://www.fmkorea.com/index.php?mid=a',
+                  }),
+                });
+              // 문서 응답이 오면 response 이벤트가 먼저 발생한다.
               rec.pageHandlers.response?.({
-                status: () => navStatus,
+                status: () => status,
                 request: () => ({
                   isNavigationRequest: () => true,
                   frame: () => mainFrame,
                   method: () => 'GET',
                   resourceType: () => 'document',
-                  url: () => 'https://www.fmkorea.com/index.php?mid=a',
+                  url: () => 'https://www.fmkorea.com/index.php?mid=a&secret=1',
                 }),
               });
-            // 문서 응답이 오면 response 이벤트가 먼저 발생한다.
-            rec.pageHandlers.response?.({
-              status: () => status,
-              request: () => ({
-                isNavigationRequest: () => true,
-                frame: () => mainFrame,
-                method: () => 'GET',
-                resourceType: () => 'document',
-                url: () => 'https://www.fmkorea.com/index.php?mid=a&secret=1',
-              }),
-            });
-            return { status: () => status };
-          },
-          waitForTimeout: async () => {},
-          content,
-        }),
+              return { status: () => status };
+            },
+            waitForTimeout: async () => {},
+            content,
+          };
+          pages.add(page);
+          return page;
+        },
       };
     },
   };
@@ -1590,6 +1606,7 @@ const runRecording = async (opts, configOverrides = {}) => {
     playwrightNavigationTimeoutMs: 500,
     playwrightChallengeWaitMs: 6000,
     maxPagesPerPoll: 1,
+    playwrightBlockResources: true,
     ...configOverrides,
   });
   __testing.installBrowser(browser, config);
@@ -1603,7 +1620,7 @@ const runRecording = async (opts, configOverrides = {}) => {
   }
 };
 
-test('모바일 기본 설정: 페이지·폴링이 바뀌어도 Android 설정과 익명 쿠키를 유지한다', async () => {
+test('모바일 기본 설정: 페이지·폴링이 바뀌어도 Android 설정과 브라우저 세션을 유지한다', async () => {
   const cookies = [{ name: 'visitor', value: 'anonymous', domain: '.fmkorea.com', path: '/' }];
   let nextId = 8200000;
   const { browser, rec } = recordingBrowser({
@@ -1619,7 +1636,9 @@ test('모바일 기본 설정: 페이지·폴링이 바뀌어도 Android 설정�
       assert.equal(result.posts.length, 2);
       assert.equal(result.blocked, false);
     }
-    assert.equal(rec.contextOptions.length, 4);
+    assert.equal(rec.contextOptions.length, 1);
+    assert.equal(rec.closedPages, 4);
+    assert.equal(rec.closedContexts, 0);
     for (const options of rec.contextOptions) {
       assert.match(options.userAgent, /Android.*Pixel 7.*Chrome\/.*Mobile/);
       assert.equal(options.userAgent, rec.contextOptions[0].userAgent);
@@ -1628,7 +1647,7 @@ test('모바일 기본 설정: 페이지·폴링이 바뀌어도 Android 설정�
       assert.ok(options.viewport.width < 500);
       assert.ok(options.deviceScaleFactor > 1);
     }
-    assert.deepEqual(rec.addedCookies, [cookies, cookies, cookies]);
+    assert.deepEqual(rec.addedCookies, [], '쿠키 스냅샷을 복원하지 않고 브라우저가 관리한다');
 
     // UA가 우연히 같아도 데스크톱 설정에 모바일 쿠키를 넣지 않는다.
     await captureLog(() => fetchLatestPosts({
@@ -1637,7 +1656,8 @@ test('모바일 기본 설정: 페이지·폴링이 바뀌어도 Android 설정�
       userAgent: rec.contextOptions[0].userAgent,
       maxPagesPerPoll: 1,
     }));
-    assert.equal(rec.addedCookies.length, 3);
+    assert.equal(rec.contextOptions.length, 2, '기기가 다르면 세션을 분리한다');
+    assert.equal(rec.addedCookies.length, 0);
   } finally {
     __testing.resetBrowser();
   }
@@ -1649,7 +1669,8 @@ test('데스크톱 설정에서는 여러 페이지에 USER_AGENT를 고정하�
     { playwrightMobile: false, userAgent: 'custom-desktop-agent', maxPagesPerPoll: 2 }
   );
   assert.equal(result.blocked, false);
-  assert.equal(rec.contextOptions.length, 2);
+  assert.equal(rec.contextOptions.length, 1);
+  assert.equal(rec.closedPages, 2);
   for (const options of rec.contextOptions) {
     assert.equal(options.userAgent, 'custom-desktop-agent');
     assert.deepEqual(options.viewport, { width: 1366, height: 768 });
@@ -1658,7 +1679,7 @@ test('데스크톱 설정에서는 여러 페이지에 USER_AGENT를 고정하�
   }
 });
 
-test('모바일 모드에서도 쿠키 재사용을 끌 수 있다', async () => {
+test('모바일 모드에서도 세션 재사용을 끌 수 있다', async () => {
   const { rec, result } = await runRecording(
     {
       status: 200,
@@ -1669,6 +1690,7 @@ test('모바일 모드에서도 쿠키 재사용을 끌 수 있다', async () =>
   );
   assert.equal(result.blocked, false);
   assert.equal(rec.contextOptions.length, 2);
+  assert.equal(rec.closedContexts, 2);
   assert.deepEqual(rec.addedCookies, []);
 });
 
@@ -1687,6 +1709,76 @@ test('HTTP 모드에서도 페이지마다 User-Agent를 바꾸지 않는다', a
     assert.deepEqual(userAgents, ['fixed-http-agent', 'fixed-http-agent']);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('모바일 UA의 Chrome 버전은 실제 실행 브라우저 버전과 일치한다', async () => {
+  const { rec, result } = await runRecording({
+    status: 200,
+    version: '156.0.8078.114',
+    content: async () => POSTS_HTML(8300001, '버전'),
+  });
+  assert.equal(result.blocked, false);
+  assert.match(rec.contextOptions[0].userAgent, /Chrome\/156\.0\.8078\.114 Mobile/);
+});
+
+test('기본 브라우징은 리소스 라우팅 없이 HTTP 캐시와 이미지 로딩을 유지한다', async () => {
+  const { rec, result } = await runRecording(
+    { status: 200, content: async () => POSTS_HTML(8300002, '리소스') },
+    { playwrightBlockResources: false }
+  );
+  assert.equal(result.blocked, false);
+  assert.equal(rec.routeHandler, undefined);
+});
+
+test('차단 응답에서 갱신된 세션을 다음 폴링에서도 사용하고 페이지는 매번 닫는다', async () => {
+  let read = 0;
+  const { browser, rec } = recordingBrowser({
+    status: 200,
+    content: async () => (++read === 1 ? MARKER_HTML : POSTS_HTML(8300003, '복구')),
+  });
+  const config = pwConfig({ playwrightChallengeWaitMs: 0, maxPagesPerPoll: 1 });
+  __testing.installBrowser(browser, config);
+  try {
+    await captureLog(() => assert.rejects(fetchLatestPosts(config), AntiBotBlockedError));
+    const { result } = await captureLog(() => fetchLatestPosts(config));
+    assert.equal(result.posts.length, 1);
+    assert.equal(rec.contextOptions.length, 1, '차단 전후에 같은 컨텍스트를 사용해야 한다');
+    assert.equal(rec.closedContexts, 0, '정상/차단 응답 때문에 세션을 지우면 안 된다');
+    assert.equal(rec.closedPages, 2, '완료한 탭은 남기지 않는다');
+  } finally {
+    __testing.resetBrowser();
+  }
+});
+
+test('auto 모드도 차단 즉시 중단 설정이면 HTTP fallback을 보내지 않는다', async () => {
+  const originalFetch = globalThis.fetch;
+  let httpCalls = 0;
+  globalThis.fetch = async () => { httpCalls++; return new Response(POSTS_HTML(8300004, 'HTTP')); };
+  __testing.setPlaywrightInner(async () => ({ blocked: true, note: 'blocked' }));
+  try {
+    await captureLog(() => assert.rejects(fetchLatestPosts(pwConfig({ crawlMode: 'auto' })), AntiBotBlockedError));
+    assert.equal(httpCalls, 0);
+  } finally {
+    __testing.setPlaywrightInner(undefined);
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('원격 컨텍스트가 닫히면 새 세션으로 복구하고 옛 close 이벤트는 새 세션을 지우지 않는다', async () => {
+  const { browser, rec } = recordingBrowser({ status: 200, content: async () => POSTS_HTML(8300005, '복구') });
+  const config = pwConfig({ maxPagesPerPoll: 1 });
+  __testing.installBrowser(browser, config);
+  try {
+    await captureLog(() => fetchLatestPosts(config));
+    rec.contextHandlers[0].close();
+    await captureLog(() => fetchLatestPosts(config));
+    assert.equal(rec.contextOptions.length, 2);
+    rec.contextHandlers[0].close();
+    await captureLog(() => fetchLatestPosts(config));
+    assert.equal(rec.contextOptions.length, 2, '옛 컨텍스트 이벤트가 새 세션을 지우면 안 된다');
+  } finally {
+    __testing.resetBrowser();
   }
 });
 
@@ -1756,7 +1848,7 @@ test('diagnostics: 라우트에서 abort 한 요청은 aborted_by_monitor 로 �
     };
     return ctx;
   };
-  const config = pwConfig({ playwrightNavigationTimeoutMs: 500, playwrightChallengeWaitMs: 6000, maxPagesPerPoll: 1 });
+  const config = pwConfig({ playwrightNavigationTimeoutMs: 500, playwrightChallengeWaitMs: 6000, maxPagesPerPoll: 1, playwrightBlockResources: true });
   __testing.installBrowser(browser, config);
   try {
     const out = await withFakeChallengeClock(() => captureLog(() => fetchLatestPosts(config).then((r) => r, (e) => e)));

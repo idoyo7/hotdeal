@@ -57,6 +57,13 @@ npm test
 ```
 
 테스트는 TypeScript 빌드 후 `tests/*.js` 기반의 Node 테스트 스위트를 실행합니다.
+실제 Chromium 세션·저장소·캐시·탭 정리는 로컬 HTTP fixture로 별도 검증할 수 있습니다.
+브라우저 경로를 지정하지 않으면 이 통합 테스트는 건너뜁니다.
+
+```bash
+npm run build
+HOTDEAL_TEST_BROWSER_PATH=/usr/bin/chromium node --test tests/browserSession.test.js
+```
 
 ## 로컬 Docker 테스트
 
@@ -70,10 +77,10 @@ npm run docker:test
 현재 Dockerfile은 경량화를 위해 Playwright 번들 브라우저를 이미지에 내장하지 않고,
 컨테이너의 시스템 Chromium(`PLAYWRIGHT_EXECUTABLE_PATH=/usr/bin/chromium`)을 사용합니다.
 
-참고: IP/지역에 따라 fmkorea가 430/429 차단 페이지를 반환하면 즉시 추적이 중단됩니다.
-이때는 `FMKOREA_BOARD_URLS`에 다른 접근 가능한 URL을 넣어 우회 후보를 추가하세요.
-우선적으로는 `https://m.fmkorea.com/hotdeal` 또는 해당 국가 IP에서 동작하는 보조 도메인을 추가해 보세요.
-실제 실행에서는 기준 URL 실패 시 자동으로 모바일/데스크톱 미러를 같이 시도하도록 구성되어 있습니다.
+참고: fmkorea가 430/429 차단 페이지를 반환하면 확인 페이지의 자동 진행을 기다립니다.
+통과하지 못하면 `ABORT_ON_BLOCK=true`(기본)에 따라 해당 수집을 중단하고 쿨다운을 적용합니다.
+이 경우 미러나 HTTP fallback으로 추가 요청하지 않습니다. 일반적인 요청 실패에는
+`BOARD_MIRROR_FALLBACK` 설정에 따라 모바일/데스크톱 미러를 시도합니다.
 
 기본 크롤링 모드는 `CRAWL_MODE=playwright`입니다.
 필요하면 `http` 또는 `auto`로 바꿔서 실행할 수 있습니다.
@@ -125,11 +132,12 @@ npm run docker:test
 | `PLAYWRIGHT_WS_ENDPOINT` | 원격 Playwright 브라우저 WebSocket endpoint(선택) |
 | `PLAYWRIGHT_EXECUTABLE_PATH` | 로컬 Chromium/Chrome 실행 파일 경로(선택) |
 | `PLAYWRIGHT_HEADLESS` | Playwright 헤드리스 모드 (`true`/`false`) |
-| `PLAYWRIGHT_MOBILE` | Pixel 7(Android Chrome) 모바일 에뮬레이션: UA·화면·배율·터치 설정을 함께 적용 (기본 `true`, `false`면 데스크톱) |
+| `PLAYWRIGHT_MOBILE` | Pixel 7(Android Chrome) 모바일 에뮬레이션: UA·화면·배율·터치 설정 적용, UA의 Chrome 버전은 실행 브라우저와 일치시킴 (기본 `true`, `false`면 데스크톱) |
 | `PLAYWRIGHT_NAV_TIMEOUT_MS` | Playwright 페이지 로딩 타임아웃(ms) |
 | `PLAYWRIGHT_WAIT_AFTER_LOAD_MS` | DOM 로딩 후 추가 대기(ms) |
 | `PLAYWRIGHT_CHALLENGE_WAIT_MS` | 대기형 안티봇 챌린지 통과를 기다리는 최대 시간(ms, 기본 `30000`, `0`이면 끔) |
-| `PLAYWRIGHT_PERSIST_COOKIES` | 성공한 요청의 쿠키를 기기 설정·UA별로 메모리에 보관해 다음 요청에 재사용 (기본 `true`, 프로세스/브라우저 재시작 시 초기화) |
+| `PLAYWRIGHT_PERSIST_COOKIES` | 기기 설정·UA별 브라우저 컨텍스트를 유지해 쿠키·localStorage·IndexedDB·캐시를 재사용 (기존 설정 이름 유지, 기본 `true`). 완료한 탭만 닫고, 브라우저 교체/재시작 시 초기화. `false`면 요청마다 새 컨텍스트 사용 |
+| `PLAYWRIGHT_BLOCK_RESOURCES` | 이미지/미디어/폰트 요청을 차단하는 절약 모드 (기본 `false`). `true`면 HTTP 캐시도 비활성화되며, 확인 페이지 감지 후에는 리소스 허용 |
 | `METRICS_PORT` | k8s 엔트리포인트의 Prometheus `/metrics` 포트 (기본 `9464`, `0`이면 끔) |
 | `SLACK_WEBHOOK_URL` | Slack Incoming Webhook URL |
 | `TELEGRAM_BOT_TOKEN` | Telegram Bot Token |
@@ -143,7 +151,11 @@ npm run docker:test
 Slack 또는 Telegram 둘 다 설정하면 둘 다 전송됩니다.
 
 Playwright는 기본적으로 로그인 없이 Android Chrome 모바일 설정으로 접속합니다.
-요청마다 User-Agent를 바꾸지 않으며, 성공한 요청의 쿠키는 같은 기기 설정에서 재사용합니다.
+요청마다 User-Agent를 바꾸지 않으며, Chrome 버전은 실제 실행 중인 브라우저에서 가져옵니다.
+같은 기기 설정의 컨텍스트를 계속 사용하므로 차단 응답의 쿠키 갱신·삭제도 다음 요청에 반영됩니다.
+기본 설정에서는 리소스를 가로채지 않아 브라우저의 이미지 로딩과 HTTP 캐시가 동작합니다.
+탭은 요청마다 닫으므로 `sessionStorage`는 유지되지 않습니다. 컨텍스트 상태는 별도 파일로 저장하지 않으며,
+브라우저 교체(기본 24시간), 장애, 프로세스 재시작 시 초기화됩니다.
 모바일 에뮬레이션은 실제 휴대폰이나 이동통신망 접속으로 전환하는 기능이 아니므로 서버 IP는 그대로이고,
 차단 해제를 보장하지 않습니다. 차단 시 중단 및 쿨다운 설정은 계속 적용됩니다.
 

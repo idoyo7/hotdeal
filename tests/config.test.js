@@ -44,6 +44,15 @@ test('getConfig uses mobile Playwright by default and allows desktop mode', () =
   });
 });
 
+test('getConfig loads browser resources by default and allows opting into blocking', () => {
+  withEnv({ PLAYWRIGHT_BLOCK_RESOURCES: undefined }, () => {
+    assert.equal(getConfig().playwrightBlockResources, false);
+  });
+  withEnv({ PLAYWRIGHT_BLOCK_RESOURCES: 'true' }, () => {
+    assert.equal(getConfig().playwrightBlockResources, true);
+  });
+});
+
 test('getConfig keeps the configured interval and defaults jitter to one minute, with configurable width or opt-out', () => {
   withEnv({ REQUEST_INTERVAL_MS: '300000', REQUEST_INTERVAL_JITTER_MS: undefined }, () => {
     const config = getConfig();

@@ -48,5 +48,6 @@ test('logStartupTimezone logs the resolved timezone and its UTC offset in minute
   const parsed = JSON.parse(captured[0]);
   assert.strictEqual(parsed.event, 'monitor.startup.timezone');
   assert.strictEqual(parsed.timezone, Intl.DateTimeFormat().resolvedOptions().timeZone);
-  assert.strictEqual(parsed.offsetMinutes, -new Date().getTimezoneOffset());
+  // JSON 직렬화는 UTC의 -0을 0으로 정규화한다.
+  assert.strictEqual(parsed.offsetMinutes, -new Date().getTimezoneOffset() || 0);
 });
