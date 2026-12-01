@@ -1,5 +1,5 @@
 import { load, type CheerioAPI } from 'cheerio';
-import type { Browser, BrowserContext, Page } from 'playwright-core';
+import type { Browser, BrowserContext, CDPSession, Page } from 'playwright-core';
 import { AppConfig } from './config.js';
 import { HotdealPost } from './types.js';
 import { logger } from './logger.js';
@@ -14,10 +14,13 @@ const BROWSER_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24시간마다 브라우저 �
 // 요청이 끝나면 탭만 닫는다. 차단 응답의 쿠키 갱신/삭제도 브라우저가 그대로 관리한다.
 // 브라우저 교체·종료 시 컨텍스트도 함께 폐기하며 디스크에는 저장하지 않는다.
 const browserContexts = new Map<string, BrowserContext>();
+const nativeAttemptCleanups = new WeakMap<Browser, Set<() => Promise<void>>>();
+const browserDisposals = new WeakMap<Browser, Promise<void>>();
 
 const getBrowserConfigKey = (config: AppConfig): string =>
   JSON.stringify({
     wsEndpoint: config.playwrightWsEndpoint,
+    cdpEndpoint: config.playwrightCdpEndpoint,
     headless: config.playwrightHeadless,
     executablePath: config.playwrightExecutablePath,
   });
@@ -31,15 +34,20 @@ const getSharedBrowser = async (config: AppConfig): Promise<Browser> => {
   }
 
   if (sharedBrowser) {
-    await sharedBrowser.close().catch(() => {});
-    sharedBrowser = undefined;
+    await discardSharedBrowser(sharedBrowser);
   }
   browserContexts.clear();
 
   const mod = await import('playwright-core');
   const chromium = mod.chromium;
 
-  if (config.playwrightWsEndpoint) {
+  if (config.playwrightCdpEndpoint) {
+    // 일반 Chromium의 기본 프로필에 연결한다. UA·기기·미디어 설정을 덮어쓰지 않는다.
+    sharedBrowser = await chromium.connectOverCDP(config.playwrightCdpEndpoint, {
+      noDefaults: true,
+      timeout: config.playwrightNavigationTimeoutMs,
+    });
+  } else if (config.playwrightWsEndpoint) {
     sharedBrowser = await chromium.connect(config.playwrightWsEndpoint);
   } else {
     let executablePath = config.playwrightExecutablePath;
@@ -87,21 +95,36 @@ const getSharedBrowser = async (config: AppConfig): Promise<Browser> => {
  * 응답 없는 브라우저를 버린다: 참조를 즉시 비워 다음 요청이 새로 만들게 하고,
  * 세션 참조도 비운다. close 는 기다리지 않고(멈출 수 있음) 실패는 무시한다.
  */
-const discardSharedBrowser = (target?: Browser): void => {
+const discardSharedBrowser = (target?: Browser): Promise<void> => {
   // 시도가 시작할 때 쓴 브라우저(target)가 이미 교체됐다면 그 옛 브라우저만 닫는다 —
   // 새 공유 브라우저와 세션은 옛 시도의 늦은 실패에 휘둘리면 안 된다.
-  if (target && target !== sharedBrowser) {
-    void target.close().catch(() => {});
-    return;
+  const browser = target ?? sharedBrowser;
+  if (!target || target === sharedBrowser) {
+    sharedBrowser = undefined;
+    sharedBrowserConfig = undefined;
+    sharedBrowserCreatedAt = 0;
+    browserContexts.clear();
   }
-  const browser = sharedBrowser;
-  sharedBrowser = undefined;
-  sharedBrowserConfig = undefined;
-  sharedBrowserCreatedAt = 0;
-  browserContexts.clear();
-  if (browser) {
-    void browser.close().catch(() => {});
-  }
+  if (!browser) return Promise.resolve();
+  const pending = browserDisposals.get(browser);
+  if (pending) return pending;
+  // CDP close() disconnects rather than terminating the independently launched
+  // browser. Close our targets before disconnecting, without delaying an outer
+  // deadline return. Repeated inner/finally/outer discards share this operation.
+  const disposal = Promise.resolve().then(async () => {
+    try {
+      await raceWithDeadline(
+        Promise.allSettled([...(nativeAttemptCleanups.get(browser) ?? [])].map((cleanup) => cleanup())),
+        PLAYWRIGHT_CLEANUP_TIMEOUT_MS,
+        'native attempts cleanup'
+      );
+    } catch {
+      // A broken CDP connection must not prevent bounded disposal.
+    }
+    await raceWithDeadline(browser.close(), PLAYWRIGHT_CLEANUP_TIMEOUT_MS, 'browser.close').catch(() => {});
+  }).catch(() => {});
+  browserDisposals.set(browser, disposal);
+  return disposal;
 };
 
 export class DeadlineExceededError extends Error {
@@ -136,12 +159,7 @@ export const raceWithDeadline = <T>(promise: Promise<T>, ms: number, label: stri
 };
 
 export const closeSharedBrowser = async (): Promise<void> => {
-  browserContexts.clear();
-  if (sharedBrowser) {
-    await sharedBrowser.close().catch(() => {});
-    sharedBrowser = undefined;
-    sharedBrowserConfig = undefined;
-  }
+  await discardSharedBrowser();
 };
 
 const MAX_PARENT_DEPTH = 4;
@@ -704,6 +722,89 @@ export const waitForChallengeToClear = async (
 
 // 컨텍스트 정리·쿠키 읽기처럼 Playwright 가 타임아웃을 주지 않는 호출의 개별 상한.
 const PLAYWRIGHT_CLEANUP_TIMEOUT_MS = 5000;
+
+/** Own one native tab and all targets opened from it, including popups whose
+ * Playwright events have not yet reached this CDP connection. */
+const createNativeAttempt = (browser: Browser, context: BrowserContext): {
+  page: Promise<Page>;
+  cleanup: () => Promise<void>;
+} => {
+  let protocol: CDPSession | undefined;
+  let cleanupPromise: Promise<void> | undefined;
+  let cleanupRequested = false;
+  const ownedPages = new Set<Page>();
+  const ownedTargets = new Set<string>();
+  const trackPage = (page: Page): void => {
+    ownedPages.add(page);
+    page.on('popup', trackPage);
+    if (cleanupRequested) void page.close().catch(() => {});
+  };
+
+  // Register before creating the tab. A deadline while newPage() is pending
+  // must wait for its late result (within the cleanup bound), not disconnect
+  // first and strand the created target in the external profile.
+  let pagePromise: Promise<Page>;
+  const cleanup = (): Promise<void> => {
+    if (cleanupPromise) return cleanupPromise;
+    cleanupRequested = true;
+    // If creation returned a Page but target-ID capture stalled, there has not
+    // been a navigation yet. Close that known owned blank tab best-effort too.
+    if (ownedTargets.size === 0) {
+      for (const page of ownedPages) void page.close().catch(() => {});
+    }
+    const cleanupEnd = Date.now() + PLAYWRIGHT_CLEANUP_TIMEOUT_MS;
+    cleanupPromise = raceWithDeadline((async () => {
+      await pagePromise.catch(() => {});
+      if (protocol && ownedTargets.size > 0) {
+        while (true) {
+          if (Date.now() >= cleanupEnd) throw new DeadlineExceededError('native target cleanup exceeded deadline');
+          const { targetInfos } = await protocol.send('Target.getTargets');
+          // Keep ancestor IDs after closing them: a popup can outlive its opener.
+          let foundDescendant = true;
+          while (foundDescendant) {
+            foundDescendant = false;
+            for (const info of targetInfos) {
+              if (info.openerId && ownedTargets.has(info.openerId) && !ownedTargets.has(info.targetId)) {
+                ownedTargets.add(info.targetId);
+                foundDescendant = true;
+              }
+            }
+          }
+          const remaining = targetInfos.filter((info) => ownedTargets.has(info.targetId));
+          if (remaining.length === 0) break;
+          await Promise.all(remaining.map(({ targetId }) => protocol!.send('Target.closeTarget', { targetId })));
+          // Target.closeTarget acknowledges the request before target destruction.
+          // Re-query until both roots and descendants disappear from Chromium.
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      } else {
+        await Promise.all([...ownedPages].map((page) => page.close()));
+      }
+    })(), PLAYWRIGHT_CLEANUP_TIMEOUT_MS, 'native targets cleanup').finally(() => {
+      nativeAttemptCleanups.get(browser)?.delete(cleanup);
+      if (protocol) void protocol.detach().catch(() => {});
+    });
+    return cleanupPromise;
+  };
+  const cleanups = nativeAttemptCleanups.get(browser) ?? new Set<() => Promise<void>>();
+  cleanups.add(cleanup);
+  nativeAttemptCleanups.set(browser, cleanups);
+  pagePromise = (async () => {
+    protocol = await browser.newBrowserCDPSession();
+    const page = await context.newPage();
+    trackPage(page);
+    const tabProtocol = await context.newCDPSession(page);
+    try {
+      const { targetInfo } = await tabProtocol.send('Target.getTargetInfo');
+      ownedTargets.add(targetInfo.targetId);
+    } finally {
+      void tabProtocol.detach().catch(() => {});
+    }
+    if (cleanupRequested) throw new DeadlineExceededError('native tab created after attempt ended');
+    return page;
+  })();
+  return { page: pagePromise, cleanup };
+};
 // 한 번의 시도 전체 마감 = 네비게이션 + 로드 후 대기 + 챌린지 대기 + 이 여유(브라우저 기동·쿠키·정리).
 let playwrightAttemptSlackMs = 20_000;
 
@@ -953,11 +1054,14 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
 ): Promise<PlaywrightFetchResult> => {
   let context: BrowserContext | undefined;
   let page: Page | undefined;
+  let nativeAttempt: ReturnType<typeof createNativeAttempt> | undefined;
+  const nativeBrowser = Boolean(config.playwrightCdpEndpoint);
   // 기존 설정 이름을 유지한다. true이면 쿠키뿐 아니라 컨텍스트의 저장소·캐시도 재사용한다.
-  const persistSession = config.playwrightPersistCookies !== false;
+  // CDP의 기본 프로필은 외부 브라우저 소유이며 항상 유지한다.
+  const persistSession = nativeBrowser || config.playwrightPersistCookies !== false;
 
   try {
-    const mobile = config.playwrightMobile !== false;
+    const mobile = !nativeBrowser && config.playwrightMobile !== false;
     // Chromium과 맞는 Android 프리셋의 UA·화면·배율·터치 설정을 함께 적용한다.
     const device = mobile ? (await import('playwright-core')).devices['Pixel 7'] : undefined;
     const browser = await getSharedBrowser(config);
@@ -967,7 +1071,14 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
       ? device.userAgent.replace(/Chrome\/[\d.]+/, `Chrome/${browser.version()}`)
       : userAgent;
     const sessionKey = JSON.stringify({ mobile, userAgent });
-    context = persistSession ? browserContexts.get(sessionKey) : undefined;
+    if (nativeBrowser) {
+      context = browser.contexts()[0];
+      if (!context) {
+        throw new Error('CDP browser has no default context');
+      }
+    } else {
+      context = persistSession ? browserContexts.get(sessionKey) : undefined;
+    }
     if (!context) {
       context = await browser.newContext({
         viewport: { width: 1366, height: 768 },
@@ -1024,7 +1135,17 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
       }
     };
 
-    page = await context.newPage();
+    if (nativeBrowser) {
+      nativeAttempt = createNativeAttempt(browser, context);
+      page = await nativeAttempt.page;
+      userAgent = await raceWithDeadline(
+        page.evaluate(() => navigator.userAgent),
+        PLAYWRIGHT_CLEANUP_TIMEOUT_MS,
+        'native user agent'
+      );
+    } else {
+      page = await context.newPage();
+    }
     if (config.playwrightBlockResources === true) {
       await page.route('**/*', (route) => {
         const request = route.request();
@@ -1209,10 +1330,12 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
   } finally {
     if (context) {
       try {
-        if (!persistSession) {
+        if (nativeAttempt) {
+          await nativeAttempt.cleanup();
+        } else if (!persistSession) {
           await raceWithDeadline(context.close(), PLAYWRIGHT_CLEANUP_TIMEOUT_MS, 'context.close');
         } else if (page) {
-          // 모니터 전용 컨텍스트의 팝업도 닫아 다음 폴링 사이에 탭·백그라운드 요청이 남지 않게 한다.
+          // 모니터 전용 컨텍스트의 탭만 정리하고 세션은 유지한다.
           await raceWithDeadline(
             Promise.all(context.pages().map((tab) => tab.close())),
             PLAYWRIGHT_CLEANUP_TIMEOUT_MS,

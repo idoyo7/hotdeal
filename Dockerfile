@@ -20,11 +20,13 @@ FROM base
 ENV NODE_ENV=production
 ENV TZ=Asia/Seoul
 ENV PLAYWRIGHT_EXECUTABLE_PATH=/usr/bin/chromium
+ENV PLAYWRIGHT_NATIVE_BROWSER=true
 WORKDIR /app
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     chromium \
+    xvfb \
     ca-certificates \
     fonts-noto-color-emoji \
   && rm -rf /var/lib/apt/lists/*
@@ -32,5 +34,7 @@ RUN apt-get update \
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY package.json ./package.json
 COPY --from=build /app/dist ./dist
+COPY --chmod=755 scripts/run-browser-monitor.sh ./scripts/run-browser-monitor.sh
 
+ENTRYPOINT ["/app/scripts/run-browser-monitor.sh"]
 CMD ["node", "dist/index.js"]

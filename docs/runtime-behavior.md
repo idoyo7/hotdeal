@@ -56,8 +56,9 @@
 
 - 모바일/데스크톱 미러 URL 후보 자동 시도
 - `ddosCheckOnly=1` 후보 URL 추가 시도
-- User-Agent 고정: 모바일 Playwright는 Pixel 7(Android Chrome) 프리셋의 Chrome 버전을 실행 브라우저에 맞춤. HTTP/데스크톱은 `USER_AGENT` 사용
-- `PLAYWRIGHT_MOBILE=true`(기본): 모바일 UA·화면·배율·터치 설정을 함께 적용, 계정 로그인 없음
+- Docker 기본값: Xvfb에서 일반 Chromium 실행 → loopback CDP에 연결 → 기본 프로필 사용. UA나 기기 설정을 덮어쓰지 않음
+- CDP 연결을 끊어도 Chromium과 프로필은 유지. 수집이 연 탭·팝업만 닫고 기존 탭은 보존
+- `PLAYWRIGHT_NATIVE_BROWSER=false`로 Playwright 직접 기동 가능. 이 모드의 기본값은 Pixel 7 모바일 에뮬레이션이며, HTTP/데스크톱은 `USER_AGENT` 사용
 - `PLAYWRIGHT_PERSIST_COOKIES=true`(기본): 기기 설정·UA별 컨텍스트를 재사용해 쿠키·localStorage·IndexedDB·HTTP 캐시를 유지. 차단 응답의 쿠키 갱신/삭제도 반영
 - 완료한 탭은 매 요청 닫으며, `sessionStorage`는 유지하지 않음. 브라우저 교체(기본 24시간)·장애·프로세스 재시작 시 컨텍스트 초기화. `false`면 매 요청 컨텍스트까지 종료
 - Playwright context에서 locale/timezone/header 적용
@@ -71,6 +72,16 @@
 12:11부터 코드 변경 없이 정상 수집이 재개됐습니다. 당시 실행 Chromium은 156, 모바일 UA는 153이었습니다.
 이 불일치와 요청마다 컨텍스트를 초기화하던 동작을 수정했지만, 사이트의 차단 판단 원인은 확인되지 않았습니다.
 운영의 10분 고정 쿨다운은 수동 차단 해제 후 빠르게 재개하려는 기존 설정을 유지합니다.
+
+같은 날 재배포 후에도 모바일 헤드리스 모드는 429 확인 페이지에서 토큰을 받지 못했습니다.
+동일한 IP의 일반 Chromium 기본 프로필에서는 `429 → POST /try_unblock.php → 302 → 게시판 200`을
+확인했고, 이 방식을 Docker 기본 실행 경로로 적용했습니다. 실제 수집 코드로도 게시글 25건을 확인했습니다.
+운영의 기존 수집기는 18:10~18:11(KST)에 세 게시판에서 17·15·9건을 수집하며 복구됐습니다.
+이 관측은 해당 시점의 통과 증거이며 사이트가 이후 모든 요청을 허용한다는 보장은 아닙니다.
+
+실행 스크립트는 브라우저·화면 프로세스 종료 시 모니터도 종료해 컨테이너 재시작을 유도합니다.
+SIGTERM에는 먼저 모니터에 종료를 요청하고 최대 75초 동안 진행 중인 알림 전송을 기다린 뒤,
+브라우저·화면 프로세스를 정리합니다. Kubernetes의 종료 유예 90초 안에서 완료하도록 구성합니다.
 
 참고: [Playwright 라우팅과 캐시](https://playwright.dev/docs/api/class-browsercontext#browser-context-route),
 [브라우저 저장소](https://playwright.dev/docs/auth#session-storage).

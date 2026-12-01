@@ -15,6 +15,7 @@ config/slack.env
 logs/
 scripts/*
 !scripts/run-local.sh
+!scripts/run-browser-monitor.sh
 !scripts/run-docker.sh
 !scripts/run-keyword-once-local.sh
 !scripts/run-keyword-once-docker.sh

@@ -1947,3 +1947,105 @@ test('goto 430 뒤 메인 프레임이 200 게시판으로 바뀌면 통과', as
     __testing.resetBrowser();
   }
 });
+
+const nativeLifecycleBrowser = ({ content, goto, createDelayMs = 0, closeDelayMs = 0 } = {}) => {
+  const targets = new Map([['preserved', { targetId: 'preserved', type: 'page' }]]);
+  const closedTargets = [];
+  const disconnects = [];
+  const page = {
+    on: () => {},
+    mainFrame: () => ({}),
+    evaluate: async () => 'native-agent',
+    goto: goto ?? (async () => ({ status: () => 200 })),
+    content: content ?? (async () => POSTS_HTML(8300001, 'native')),
+    close: async () => { targets.delete('root'); },
+  };
+  const context = {
+    newPage: async () => {
+      if (createDelayMs) await new Promise((resolve) => setTimeout(resolve, createDelayMs));
+      targets.set('root', { targetId: 'root', type: 'page' });
+      targets.set('popup', { targetId: 'popup', openerId: 'root', type: 'page' });
+      targets.set('grandchild', { targetId: 'grandchild', openerId: 'popup', type: 'page' });
+      return page;
+    },
+    newCDPSession: async () => ({
+      send: async () => ({ targetInfo: { targetId: 'root' } }),
+      detach: async () => {},
+    }),
+  };
+  const browser = {
+    isConnected: () => true,
+    contexts: () => [context],
+    close: async () => { disconnects.push([...targets.keys()]); },
+    newBrowserCDPSession: async () => ({
+      send: async (method, params) => {
+        if (method === 'Target.getTargets') return { targetInfos: [...targets.values()] };
+        if (closeDelayMs) await new Promise((resolve) => setTimeout(resolve, closeDelayMs));
+        closedTargets.push(params.targetId);
+        targets.delete(params.targetId);
+        return { success: true };
+      },
+      detach: async () => {},
+    }),
+  };
+  return { browser, targets, closedTargets, disconnects };
+};
+
+const nativeLifecycleConfig = (overrides = {}) => pwConfig({
+  playwrightCdpEndpoint: 'http://native-browser.test:9222',
+  playwrightWaitAfterLoadMs: 0,
+  playwrightChallengeWaitMs: 0,
+  playwrightNavigationTimeoutMs: 30,
+  maxPagesPerPoll: 1,
+  ...overrides,
+});
+
+test('native cleanup closes backend popup descendants even without Playwright popup events', async () => {
+  const fake = nativeLifecycleBrowser();
+  const config = nativeLifecycleConfig();
+  __testing.installBrowser(fake.browser, config);
+  try {
+    const { result } = await captureLog(() => fetchLatestPosts(config));
+    assert.equal(result.posts.length, 1);
+    assert.deepEqual([...fake.targets.keys()], ['preserved']);
+    assert.deepEqual(new Set(fake.closedTargets), new Set(['root', 'popup', 'grandchild']));
+    assert.equal(fake.disconnects.length, 0, 'normal cleanup retains the native connection');
+  } finally {
+    __testing.resetBrowser();
+  }
+});
+
+test('native content deadline closes owned targets before disconnect and discards only once', async () => {
+  const fake = nativeLifecycleBrowser({ content: () => new Promise(() => {}) });
+  const config = nativeLifecycleConfig();
+  __testing.installBrowser(fake.browser, config);
+  try {
+    const { result } = await captureLog(() => fetchLatestPosts(config).catch((error) => error));
+    assert.ok(result instanceof Error);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.deepEqual(fake.disconnects, [['preserved']]);
+    assert.equal(fake.closedTargets.length, 3);
+  } finally {
+    __testing.resetBrowser();
+  }
+});
+
+test('native outer deadline returns promptly while pending tab creation is cleaned before disconnect', async () => {
+  const fake = nativeLifecycleBrowser({ createDelayMs: 250, closeDelayMs: 200 });
+  const config = nativeLifecycleConfig();
+  __testing.installBrowser(fake.browser, config);
+  __testing.setAttemptSlackMs(20);
+  try {
+    const started = Date.now();
+    const { result } = await captureLog(() => fetchLatestPosts(config).catch((error) => error));
+    assert.ok(result instanceof Error);
+    assert.ok(Date.now() - started < 200, 'outer deadline must not wait for tab cleanup');
+    assert.deepEqual(fake.disconnects, [], 'do not disconnect before pending tab creation finishes');
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    assert.deepEqual([...fake.targets.keys()], ['preserved']);
+    assert.deepEqual(fake.disconnects, [['preserved']]);
+  } finally {
+    __testing.setAttemptSlackMs(20_000);
+    __testing.resetBrowser();
+  }
+});

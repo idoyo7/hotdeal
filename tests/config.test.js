@@ -44,6 +44,15 @@ test('getConfig uses mobile Playwright by default and allows desktop mode', () =
   });
 });
 
+test('getConfig accepts a native CDP endpoint and rejects ambiguous browser endpoints', () => {
+  withEnv({ PLAYWRIGHT_WS_ENDPOINT: undefined, PLAYWRIGHT_CDP_ENDPOINT: 'http://127.0.0.1:9222' }, () => {
+    assert.equal(getConfig().playwrightCdpEndpoint, 'http://127.0.0.1:9222');
+  });
+  withEnv({ PLAYWRIGHT_WS_ENDPOINT: 'ws://browser:3000/', PLAYWRIGHT_CDP_ENDPOINT: 'http://127.0.0.1:9222' }, () => {
+    assert.throws(() => getConfig(), /Configure only one/);
+  });
+});
+
 test('getConfig loads browser resources by default and allows opting into blocking', () => {
   withEnv({ PLAYWRIGHT_BLOCK_RESOURCES: undefined }, () => {
     assert.equal(getConfig().playwrightBlockResources, false);

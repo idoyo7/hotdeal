@@ -63,6 +63,7 @@ npm test
 ```bash
 npm run build
 HOTDEAL_TEST_BROWSER_PATH=/usr/bin/chromium node --test tests/browserSession.test.js
+HOTDEAL_TEST_BROWSER_PATH=/usr/bin/chromium HOTDEAL_TEST_XVFB_PATH=/usr/bin/Xvfb node --test tests/nativeBrowser.test.js
 ```
 
 ## 로컬 Docker 테스트
@@ -74,8 +75,17 @@ npm run docker:test
 도커 테스트는 이미지를 빌드하고 `.env`를 주입해 `RUN_ONCE=true` + `DRY_RUN=true`로
 한 번 실행해 컨테이너에서 보이는 로그를 바로 확인합니다.
 
-현재 Dockerfile은 경량화를 위해 Playwright 번들 브라우저를 이미지에 내장하지 않고,
-컨테이너의 시스템 Chromium(`PLAYWRIGHT_EXECUTABLE_PATH=/usr/bin/chromium`)을 사용합니다.
+Docker는 Xvfb 화면에서 시스템 Chromium을 일반 브라우저로 실행하고,
+모니터가 `http://127.0.0.1:9222`의 CDP에 연결해 기본 프로필을 사용합니다.
+Chromium 자체의 데스크톱 UA·화면·기기 설정을 유지하며, 사이트의 확인 스크립트가
+토큰을 발급받고 확인 요청을 제출할 수 있도록 페이지를 엽니다.
+프로필은 컨테이너의 `/tmp/hotdeal-browser`에 보관되며, Pod를 교체하면 새로 시작합니다.
+CDP 포트는 loopback에만 열고 Service나 Ingress로 노출하지 않습니다.
+
+`PLAYWRIGHT_NATIVE_BROWSER=false`이면 기존 Playwright 브라우저 기동 방식을 사용합니다.
+명시적인 `PLAYWRIGHT_CDP_ENDPOINT` 또는 `PLAYWRIGHT_WS_ENDPOINT`가 있으면 해당 원격 브라우저에 연결합니다.
+실행 스크립트는 Chromium·Xvfb 종료를 감시하고, 종료 신호를 받으면 먼저 모니터의 진행 중인
+알림 전송을 기다린 뒤 브라우저를 정리합니다(기본 유예 75초).
 
 참고: fmkorea가 430/429 차단 페이지를 반환하면 확인 페이지의 자동 진행을 기다립니다.
 통과하지 못하면 `ABORT_ON_BLOCK=true`(기본)에 따라 해당 수집을 중단하고 쿨다운을 적용합니다.
@@ -130,13 +140,16 @@ npm run docker:test
 | `RUN_ONCE` | `true`면 한 번만 실행 후 종료 |
 | `USER_AGENT` | HTTP 및 데스크톱 Playwright 요청 User-Agent. 모바일 Playwright는 기기 프리셋의 UA 사용 |
 | `PLAYWRIGHT_WS_ENDPOINT` | 원격 Playwright 브라우저 WebSocket endpoint(선택) |
+| `PLAYWRIGHT_CDP_ENDPOINT` | 일반 Chromium의 CDP 주소. 기본 프로필을 그대로 사용하며 UA·모바일 설정을 덮어쓰지 않음. `WS_ENDPOINT`와 동시 설정 불가 |
+| `PLAYWRIGHT_NATIVE_BROWSER` | Docker 실행 스크립트에서 일반 Chromium과 Xvfb를 기동 (기본 `true`). `false`면 기존 Playwright 기동. 명시적 원격 endpoint 또는 HTTP 모드에서는 기동하지 않음 |
+| `PLAYWRIGHT_SHUTDOWN_GRACE_SECONDS` | 실행 스크립트가 종료 시 모니터를 먼저 기다리는 시간 (기본 `75`, 범위 `0~80`초). 이후 브라우저 정리에 최대 5초. 배포 종료 유예는 90초 |
 | `PLAYWRIGHT_EXECUTABLE_PATH` | 로컬 Chromium/Chrome 실행 파일 경로(선택) |
-| `PLAYWRIGHT_HEADLESS` | Playwright 헤드리스 모드 (`true`/`false`) |
-| `PLAYWRIGHT_MOBILE` | Pixel 7(Android Chrome) 모바일 에뮬레이션: UA·화면·배율·터치 설정 적용, UA의 Chrome 버전은 실행 브라우저와 일치시킴 (기본 `true`, `false`면 데스크톱) |
+| `PLAYWRIGHT_HEADLESS` | Playwright가 직접 기동하는 브라우저의 헤드리스 모드 (`true`/`false`). CDP 연결에서는 적용하지 않음 |
+| `PLAYWRIGHT_MOBILE` | Playwright 직접 기동 시 Pixel 7 모바일 에뮬레이션 (기본 `true`). Docker의 일반 Chromium/CDP 모드에서는 브라우저 자체 설정 사용 |
 | `PLAYWRIGHT_NAV_TIMEOUT_MS` | Playwright 페이지 로딩 타임아웃(ms) |
 | `PLAYWRIGHT_WAIT_AFTER_LOAD_MS` | DOM 로딩 후 추가 대기(ms) |
 | `PLAYWRIGHT_CHALLENGE_WAIT_MS` | 대기형 안티봇 챌린지 통과를 기다리는 최대 시간(ms, 기본 `30000`, `0`이면 끔) |
-| `PLAYWRIGHT_PERSIST_COOKIES` | 기기 설정·UA별 브라우저 컨텍스트를 유지해 쿠키·localStorage·IndexedDB·캐시를 재사용 (기존 설정 이름 유지, 기본 `true`). 완료한 탭만 닫고, 브라우저 교체/재시작 시 초기화. `false`면 요청마다 새 컨텍스트 사용 |
+| `PLAYWRIGHT_PERSIST_COOKIES` | Playwright 직접 기동 시 컨텍스트를 유지해 쿠키·저장소·캐시를 재사용 (기본 `true`). `false`면 요청마다 새 컨텍스트 사용. CDP 모드의 외부 기본 프로필은 이 설정과 관계없이 유지 |
 | `PLAYWRIGHT_BLOCK_RESOURCES` | 이미지/미디어/폰트 요청을 차단하는 절약 모드 (기본 `false`). `true`면 HTTP 캐시도 비활성화되며, 확인 페이지 감지 후에는 리소스 허용 |
 | `METRICS_PORT` | k8s 엔트리포인트의 Prometheus `/metrics` 포트 (기본 `9464`, `0`이면 끔) |
 | `SLACK_WEBHOOK_URL` | Slack Incoming Webhook URL |
@@ -150,12 +163,15 @@ npm run docker:test
 
 Slack 또는 Telegram 둘 다 설정하면 둘 다 전송됩니다.
 
-Playwright는 기본적으로 로그인 없이 Android Chrome 모바일 설정으로 접속합니다.
-요청마다 User-Agent를 바꾸지 않으며, Chrome 버전은 실제 실행 중인 브라우저에서 가져옵니다.
+Docker 기본값은 로그인 없는 일반 Chromium/CDP 모드입니다. UA를 재작성하지 않으며,
+모니터가 연 탭과 그 팝업만 수집 후 닫고 기존 프로필의 다른 탭은 유지합니다.
+Playwright를 직접 기동하는 로컬/Lambda 모드에서는 기본적으로 Android Chrome 모바일 설정을 사용하며,
+요청마다 User-Agent를 바꾸지 않고 Chrome 버전은 실제 실행 중인 브라우저에서 가져옵니다.
 같은 기기 설정의 컨텍스트를 계속 사용하므로 차단 응답의 쿠키 갱신·삭제도 다음 요청에 반영됩니다.
 기본 설정에서는 리소스를 가로채지 않아 브라우저의 이미지 로딩과 HTTP 캐시가 동작합니다.
-탭은 요청마다 닫으므로 `sessionStorage`는 유지되지 않습니다. 컨텍스트 상태는 별도 파일로 저장하지 않으며,
-브라우저 교체(기본 24시간), 장애, 프로세스 재시작 시 초기화됩니다.
+탭은 요청마다 닫으므로 `sessionStorage`는 유지되지 않습니다. Playwright 직접 기동 모드의 상태는
+브라우저 교체(기본 24시간)·장애·프로세스 재시작 시 초기화됩니다.
+CDP 모드에서는 연결을 끊어도 외부 Chromium과 그 프로필이 유지됩니다.
 모바일 에뮬레이션은 실제 휴대폰이나 이동통신망 접속으로 전환하는 기능이 아니므로 서버 IP는 그대로이고,
 차단 해제를 보장하지 않습니다. 차단 시 중단 및 쿨다운 설정은 계속 적용됩니다.
 

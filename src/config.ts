@@ -92,6 +92,7 @@ export type MonitoringConfig = {
   pollOnce: boolean;
   userAgent: string;
   playwrightWsEndpoint?: string;
+  playwrightCdpEndpoint?: string;
   playwrightExecutablePath?: string;
   playwrightHeadless: boolean;
   playwrightMobile: boolean;
@@ -302,6 +303,10 @@ export const getConfig = () => {
     getEnv('USER_AGENT') ||
     'Mozilla/5.0 (compatible; FMKoreaHotdealMonitor/1.0; +https://example.com)';
   const playwrightWsEndpoint = getEnv('PLAYWRIGHT_WS_ENDPOINT');
+  const playwrightCdpEndpoint = getEnv('PLAYWRIGHT_CDP_ENDPOINT');
+  if (playwrightWsEndpoint && playwrightCdpEndpoint) {
+    throw new Error('Configure only one of PLAYWRIGHT_WS_ENDPOINT and PLAYWRIGHT_CDP_ENDPOINT');
+  }
   const playwrightExecutablePath = getEnv('PLAYWRIGHT_EXECUTABLE_PATH');
   const playwrightHeadless = toBoolean(getEnv('PLAYWRIGHT_HEADLESS'), true);
   const playwrightMobile = toBoolean(getEnv('PLAYWRIGHT_MOBILE'), true);
@@ -376,6 +381,7 @@ export const getConfig = () => {
     pollOnce,
     userAgent,
     playwrightWsEndpoint,
+    playwrightCdpEndpoint,
     playwrightExecutablePath,
     playwrightHeadless,
     playwrightMobile,
