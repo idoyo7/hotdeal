@@ -1,4 +1,4 @@
-FROM node:24.22.1-trixie-slim AS base
+FROM node:26.15.1-trixie-slim AS base
 WORKDIR /app
 
 FROM base AS deps
