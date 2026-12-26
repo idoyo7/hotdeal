@@ -21,17 +21,17 @@
     "test": "npm run build && node --test tests/*.js && TZ=Asia/Seoul node --test tests/kst/*.js"
   },
   "dependencies": {
-    "@aws-sdk/client-dynamodb": "^3.1141.0",
-    "@kubernetes/client-node": "^2.0.0",
+    "@aws-sdk/client-dynamodb": "^3.1197.0",
+    "@kubernetes/client-node": "^2.0.3",
     "cheerio": "^1.2.0",
-    "dotenv": "^18.0.4",
-    "@sparticuz/chromium-min": "^153.0.0",
-    "playwright-core": "^1.63.0",
-    "redis": "^6.2.1"
+    "dotenv": "^18.0.10",
+    "@sparticuz/chromium-min": "^158.0.1",
+    "playwright-core": "^1.66.1",
+    "redis": "^6.4.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
