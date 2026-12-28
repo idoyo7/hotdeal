@@ -40,7 +40,7 @@ const DEFS: SeriesDef[] = [
     name: 'hotdeal_challenge_total',
     help: 'Wait-type anti-bot challenges encountered, by outcome.',
     kind: 'counter',
-    labels: ['passed', 'timeout'].map((outcome) => ({ outcome })),
+    labels: ['passed', 'timeout', 'rejected'].map((outcome) => ({ outcome })),
   },
   { name: 'hotdeal_next_poll_timestamp_seconds', help: 'Scheduled time of the next poll (unix seconds).', kind: 'gauge', labels: [{}] },
 ];

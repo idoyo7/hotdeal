@@ -784,7 +784,7 @@ export const waitForChallengeToClear = async (
     maxWaitMs: number;
     intervalMs?: number;
     /** 통과 판정. 기본은 마커가 없어졌는지. 상태코드 차단으로 시작한 시도는 게시판 본문까지 요구한다. */
-    isCleared?: (body: string) => boolean;
+    isCleared?: (body: string) => boolean | Promise<boolean>;
     sleep?: (ms: number) => Promise<void>;
     now?: () => number;
   }
@@ -811,7 +811,7 @@ export const waitForChallengeToClear = async (
       }
       continue;
     }
-    if (isCleared(body)) {
+    if (await isCleared(body)) {
       return { body, outcome: 'passed', waitedMs: now() - startedAt };
     }
   }
@@ -1002,6 +1002,12 @@ const fetchCandidateByPlaywright = async (
 
 type BoardPageCheck = 'board' | 'not_board' | 'rejected';
 
+/**
+ * 한 본문에 대한 통과 판정. rejected 는 차단 페이지를 벗어난 것은 확인했지만 HTML 상한에 걸려 게시판인지
+ * 확인하지 못한 것으로, body 는 일반 경로(fetchFromBoardSource)에서 거부된다. pending 은 통과 아님.
+ */
+type ChallengeVerdict = { kind: 'board' | 'rejected'; body: string } | { kind: 'pending' };
+
 const checkBoardPage = (body: string, url: string, config: AppConfig): BoardPageCheck => {
   try {
     return extractWithFallback(loadBoundedHtml(body), url, config).length > 0 ? 'board' : 'not_board';
@@ -1044,10 +1050,7 @@ type ObservedRequest = {
 type AttemptObservation = {
   /** true 가 되면 라우트 핸들러가 image/media/font 도 통과시킨다(차단·확인 페이지 감지 시). */
   resourcesUnblocked: boolean;
-  /**
-   * 메인 프레임 navigation 응답 중 가장 마지막 것의 상태코드. 진단용이며, 본문이 HTML 상한에 걸려
-   * 게시판인지 확인할 수 없을 때만 챌린지를 벗어났는지 보는 근거로 쓴다.
-   */
+  /** 진단용: 메인 프레임 navigation 응답 중 가장 마지막 것의 상태코드. 차단 판정에는 쓰지 않는다. */
   lastMainStatus?: number;
   /** 리소스 차단 해제 전에 모니터가 abort 한 요청 수(requests 는 60건 상한이라 따로 센다). */
   abortedBeforeUnblock: number;
@@ -1338,33 +1341,61 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
     // 통과 판정: 마커가 없어야 하고, 차단 상태코드로 시작한 시도는 게시판 본문까지 요구한다.
     // (상태코드가 정상이었던 시도는 기존대로 마커 소멸만으로 통과 — 마커가 있던 200 페이지가
     // 게시판이 아닌 곳으로 넘어가도 곧바로 파싱 0건 실패로 이어져 안전 측이므로 기준을 늘리지 않았다.)
-    // 상한에 걸려 파싱하지 못하는 본문은 메인 프레임이 이후 2xx 로 다시 응답했을 때만 전환으로 인정해
-    // 넘긴다(거부는 fetchFromBoardSource 가 처리). 그런 응답이 없으면 차단 증거가 남은 것으로 본다.
-    const reachedBoard = (candidate: string): boolean => {
+    // 상한에 걸린 본문은 그 문서가 2xx 였는지 알아야 한다. 따로 관측한 lastMainStatus 는 본문보다 새 문서의
+    // 것일 수 있어, 본문과 상태코드를 evaluate 한 번으로 같은 문서에서 읽는다. 읽지 못하면 차단 증거를 유지한다.
+    const judge = async (candidate: string): Promise<ChallengeVerdict> => {
+      if (findBlockMarker(candidate) !== undefined) {
+        return { kind: 'pending' };
+      }
+      if (statusMarker === undefined) {
+        return { kind: 'board', body: candidate };
+      }
       const check = checkBoardPage(candidate, candidateUrl, config);
       if (check !== 'rejected') {
-        return check === 'board';
+        return check === 'board' ? { kind: 'board', body: candidate } : { kind: 'pending' };
       }
-      const status = observation.lastMainStatus ?? 0;
-      return status >= 200 && status < 300;
+      try {
+        const snapshot = await raceWithDeadline(
+          page!.evaluate(() => ({
+            html: document.documentElement.outerHTML,
+            status: (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined)
+              ?.responseStatus ?? 0,
+          })),
+          config.playwrightNavigationTimeoutMs,
+          'document snapshot'
+        );
+        if (snapshot.status < 200 || snapshot.status >= 300 || findBlockMarker(snapshot.html) !== undefined) {
+          return { kind: 'pending' };
+        }
+        const current = checkBoardPage(snapshot.html, candidateUrl, config);
+        return current === 'not_board' ? { kind: 'pending' } : { kind: current, body: snapshot.html };
+      } catch {
+        return { kind: 'pending' };
+      }
     };
-    const isCleared = (candidate: string): boolean =>
-      findBlockMarker(candidate) === undefined && (statusMarker === undefined || reachedBoard(candidate));
+    // 판정은 본문마다 한 번만 한다. verdict 는 마지막으로 판정한 본문의 것이고 이후 다시 판정하지 않는다.
+    let verdict = await judge(body);
+    const isCleared = async (candidate: string): Promise<boolean> => {
+      verdict = await judge(candidate);
+      return verdict.kind !== 'pending';
+    };
     // 대기 진입 조건은 "마커가 보임"이 아니라 "통과가 아직 확인되지 않음"이다. 430 대기형 중간
     // 페이지는 JS 로 스스로 새로고침하는 중이라 content() 를 읽는 시점에 마커가 이미 없을 수 있다.
-    const enteredWait = !isCleared(body) && challengeWaitMs > 0;
+    const enteredWait = verdict.kind === 'pending' && challengeWaitMs > 0;
     if (enteredWait) {
       const detectedMarker = marker ?? statusMarker ?? 'unknown';
       const { title, snippet } = extractChallengeSnippet(body);
       const waited = await waitForChallengeToClear(page, body, { maxWaitMs: challengeWaitMs, isCleared, ...challengeClock });
       body = waited.body;
       marker = findBlockMarker(body);
-      metrics.inc('hotdeal_challenge_total', { outcome: waited.outcome });
+      // 상한에 걸린 전환은 게시판을 확인한 것이 아니므로 passed 로 세지 않는다.
+      const outcome = verdict.kind === 'rejected' ? 'rejected' : waited.outcome;
+      metrics.inc('hotdeal_challenge_total', { outcome });
       logger.warn('anti-bot challenge encountered', {
         event: 'monitor.fetch.challenge',
         url: candidateUrl,
         marker: detectedMarker,
-        outcome: waited.outcome,
+        outcome,
         waitedMs: waited.waitedMs,
         resourcesUnblocked: observation.resourcesUnblocked,
         title,
@@ -1391,12 +1422,12 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
       }
     }
 
-    // 증거 해제(통과 확인) 기준: 마커가 없어야 하고, 차단 상태코드를 받았던 시도라면 추가로
-    // 본문이 실제 게시판 페이지로 파싱돼야 한다(기존 파서가 게시글 1건 이상). 상태코드가
-    // 정상이었던 시도는 마커 부재만으로 정상이다. 상태코드 차단 + 게시판 아님이면 본문 내용과
-    // 무관하게 blocked.
-    const cleared = marker === undefined && (statusMarker === undefined || reachedBoard(body));
-    if (cleared) {
+    // 증거 해제 기준(judge): 마커가 없어야 하고, 차단 상태코드를 받았던 시도라면 추가로 본문이 실제 게시판
+    // 페이지로 파싱되거나(게시글 1건 이상), 상한에 걸리되 그 문서가 2xx 여야 한다. 상태코드가 정상이었던
+    // 시도는 마커 부재만으로 정상이다. 그 밖에는 본문 내용과 무관하게 blocked.
+    const cleared = verdict.kind !== 'pending';
+    if (verdict.kind !== 'pending') {
+      body = verdict.body;
       progress.sawMarker = false;
       progress.body = body;
     }
@@ -1813,8 +1844,11 @@ const fetchFromBoardSource = async (
         try {
           $ = loadBoundedHtml(fetched.body);
         } catch (error) {
+          if (!(error instanceof HtmlRejectedError)) {
+            throw error;
+          }
           // 거부한 페이지는 0건 페이지와 같게 다룬다 — 다음 후보·미러·보드는 계속 시도한다.
-          const reason = error instanceof Error ? error.message : String(error);
+          const reason = error.message;
           logger.warn('rejected board html before extraction', {
             event: 'monitor.parse.html_rejected',
             reason,

@@ -1527,7 +1527,7 @@ test('blocked boards (aborted or not) do not increment the board failure counter
 
 // --- 리소스 차단 해제 / 진단 로그 ---
 // 컨텍스트 옵션·route 핸들러·page 이벤트 핸들러를 붙잡는 가짜 브라우저.
-const recordingBrowser = ({ status, content, cookies = async () => [], version = '156.0.8078.114' }) => {
+const recordingBrowser = ({ status, content, cookies = async () => [], version = '156.0.8078.114', evaluate }) => {
   const rec = { contextOptions: [], contextHandlers: [], addedCookies: [], closedPages: 0, closedContexts: 0, routeHandler: undefined, pageHandlers: {}, emitNav: undefined };
   const mainFrame = {};
   const browser = {
@@ -1550,6 +1550,7 @@ const recordingBrowser = ({ status, content, cookies = async () => [], version =
           const page = {
             route: async (_pattern, handler) => { rec.routeHandler = handler; },
             close: async () => { rec.closedPages++; pages.delete(page); },
+            ...(evaluate ? { evaluate } : {}),
             on: (name, handler) => { rec.pageHandlers[name] = handler; },
             mainFrame: () => mainFrame,
             url: () => 'https://www.fmkorea.com/final',
@@ -1960,6 +1961,7 @@ for (const abortOnBlock of [true, false]) {
     const tooDeep = `<html><body><a href="/8200002">통과 특가</a>${'<div>'.repeat(300)}</body></html>`;
     const { browser, rec: r } = recordingBrowser({
       status: 430,
+      evaluate: async () => ({ html: tooDeep, status: 200 }),
       content: async () => {
         // 첫 보드만 넘치는 페이지, 다음 보드는 정상 게시판.
         if (++reads === 1) return BLANK;
@@ -1998,6 +2000,8 @@ for (const abortOnBlock of [true, false]) {
       assert.equal(result.posts.length, 1);
       assert.equal(logs.filter((e) => e.event === 'monitor.fetch.blocked').length, 0);
       assert.equal(logs.filter((e) => e.event === 'monitor.parse.html_rejected').length, 1);
+      // 게시판을 확인한 것이 아니므로 passed 가 아니다.
+      assert.equal(logs.find((e) => e.event === 'monitor.fetch.challenge').outcome, 'rejected');
     } finally {
       __testing.resetBrowser();
     }
@@ -2014,6 +2018,63 @@ for (const abortOnBlock of [true, false]) {
     }
   });
 }
+
+const OVER_LIMIT_NO_MARKER = `<html><body>잠시 기다리면 접속됩니다${'<div>'.repeat(300)}</body></html>`;
+
+const runLateNavigationCase = async ({ abortOnBlock, emitDuringRead }) => {
+  let rec;
+  const { browser, rec: r } = recordingBrowser({
+    status: 430,
+    content: async () => {
+      // 200 응답은 왔지만 문서는 아직 바뀌지 않아 이전 본문이 읽힌다.
+      if (emitDuringRead) rec.emitNav(200);
+      return OVER_LIMIT_NO_MARKER;
+    },
+    // 진단 수집 중(대기가 끝난 뒤) 200 이 관측된다.
+    cookies: async () => { rec.emitNav(200); return []; },
+    evaluate: async () => ({ html: OVER_LIMIT_NO_MARKER, status: 430 }),
+  });
+  rec = r;
+  const config = pwConfig({ abortOnBlock, playwrightNavigationTimeoutMs: 500, playwrightChallengeWaitMs: 6000, maxPagesPerPoll: 1 });
+  __testing.installBrowser(browser, config);
+  try {
+    const { captured, result } = await withFakeChallengeClock(() =>
+      captureLog(() => fetchLatestPosts(config).then((value) => value, (error) => error))
+    );
+    return { result, logs: parsedLogs(captured) };
+  } finally {
+    __testing.resetBrowser();
+  }
+};
+
+for (const abortOnBlock of [true, false]) {
+  for (const emitDuringRead of [false, true]) {
+    test(`이전 문서의 본문을 나중 200 으로 통과시키지 않는다 (abortOnBlock=${abortOnBlock}, 읽는 중=${emitDuringRead})`, async () => {
+      const { result, logs } = await runLateNavigationCase({ abortOnBlock, emitDuringRead });
+      assert.ok(result instanceof Error);
+      assert.equal(result instanceof AntiBotBlockedError, abortOnBlock);
+      assert.equal(logs.filter((e) => e.event === 'monitor.fetch.blocked').length, 1);
+      assert.equal(logs.filter((e) => e.event === 'monitor.parse.html_rejected').length, 0);
+    });
+  }
+}
+
+test('파싱 중의 상한 거부가 아닌 오류는 HTML 거부로 삼키지 않고 그대로 던진다', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalCreate = adapter.createElement;
+  globalThis.fetch = async () => new Response(boardHtml, { status: 200 });
+  adapter.createElement = () => { throw new TypeError('adapter broke'); };
+  try {
+    const { captured, result } = await captureLog(() =>
+      fetchLatestPosts(guardConfig(['https://www.fmkorea.com/hotdeal'])).then((value) => value, (error) => error)
+    );
+    assert.ok(result instanceof TypeError, String(result));
+    assert.equal(parsedLogs(captured).filter((e) => e.event === 'monitor.parse.html_rejected').length, 0);
+  } finally {
+    adapter.createElement = originalCreate;
+    globalThis.fetch = originalFetch;
+  }
+});
 
 const nativeLifecycleBrowser = ({ content, goto, createDelayMs = 0, closeDelayMs = 0 } = {}) => {
   const targets = new Map([['preserved', { targetId: 'preserved', type: 'page' }]]);
