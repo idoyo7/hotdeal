@@ -5,6 +5,8 @@
  * domutils 3·css-what 6 에 묶여 있고, cheerio-select 는 css-select 7 에서 없어진 API 를 가져다 쓴다.
  * cheerio 가 수정판 위에서 다시 배포되면 이 파일을 지우고 되돌릴 수 있다.
  *
+ * 알려진 차이: css-select 7 의 :has() 는 <template> 안의 요소를 보지 않는다.
+ *
  * 위치 의사 클래스(:first, :eq() 등)와 선택자 그룹 처리는 cheerio-select 2.1.0(MIT, Felix Böhm)을
  * 옮긴 것이다. 운영자가 POST/LINK/TITLE_SELECTOR 에 쓸 수 있어 남긴다.
  */
@@ -40,6 +42,13 @@ const isFilter = (token: Selector): token is PseudoSelector => {
   }
   return token.name === 'not' && Array.isArray(token.data) && token.data.some((sel) => sel.some(isFilter));
 };
+
+/**
+ * 맨 위 컴파일에만 relativeSelector:false 를 준다. css-select 5 는 :not·:is·:has 안을 컴파일할 때 이 값을
+ * 넘기지 않았는데 7 은 옵션을 펼쳐 복사해 넘긴다. 열거되지 않게 두면 복사에서 빠져 cheerio 와 같아진다.
+ */
+const nonRelative = (options: SelectOptions): SelectOptions =>
+  Object.defineProperty({ ...options }, 'relativeSelector', { value: false, enumerable: false });
 
 const groupSelectors = (selectors: Selector[][]): [plain: Selector[][], filtered: Selector[][]] => [
   selectors.filter((sel) => !sel.some(isFilter)),
@@ -150,9 +159,10 @@ const findFilterElements = (
       remaining.unshift({ type: SelectorType.Universal, namespace: null });
     }
     const considered = result;
-    nextOptions = { ...options, relativeSelector: false, rootFunc: (element) => considered.includes(element) };
+    nextOptions = nonRelative({ ...options, rootFunc: (element) => considered.includes(element) });
   } else if (options.rootFunc && options.rootFunc !== boolbase.trueFunc) {
-    nextOptions = { ...options, rootFunc: boolbase.trueFunc };
+    const reset = { ...options, rootFunc: boolbase.trueFunc };
+    nextOptions = options.relativeSelector === false ? nonRelative(reset) : reset;
   }
 
   if (remaining.some(isFilter)) {
@@ -170,7 +180,7 @@ const filterBySelector = (selector: Selector[], elements: Element[], options: Se
       root = root.parent;
     }
     selector.push({ type: SelectorType.Pseudo, name: 'scope', data: null });
-    return findFilterElements(root, selector, { ...options, context: elements, relativeSelector: false }, true);
+    return findFilterElements(root, selector, nonRelative({ ...options, context: elements }), true);
   }
   return findFilterElements(elements, selector, options, false);
 };
