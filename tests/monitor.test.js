@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { parse, serialize } from 'parse5';
+import { adapter } from 'parse5-htmlparser2-tree-adapter';
+
 import {
   AntiBotBlockedError,
   collectUrlCandidates,
@@ -10,6 +13,7 @@ import {
   findMatchingPosts,
   waitForChallengeToClear,
   extractChallengeSnippet,
+  loadBoundedHtml,
   raceWithDeadline,
   DeadlineExceededError,
   __testing,
@@ -1309,12 +1313,12 @@ const challengeCounts = async () => {
   };
 };
 
-const runStatusCase = async (status, contents, { waitMs = 30000 } = {}) => {
+const runStatusCase = async (status, contents, { waitMs = 30000, abortOnBlock = true } = {}) => {
   const { metrics } = await import('../dist/metrics.js');
   metrics.reset();
   let n = 0;
   let reads = 0;
-  const config = pwConfig({ playwrightNavigationTimeoutMs: 500, playwrightChallengeWaitMs: waitMs, maxPagesPerPoll: 1 });
+  const config = pwConfig({ abortOnBlock, playwrightNavigationTimeoutMs: 500, playwrightChallengeWaitMs: waitMs, maxPagesPerPoll: 1 });
   __testing.installBrowser(
     fakeBrowser(
       statusPage(status, async () => {
@@ -1523,7 +1527,7 @@ test('blocked boards (aborted or not) do not increment the board failure counter
 
 // --- 리소스 차단 해제 / 진단 로그 ---
 // 컨텍스트 옵션·route 핸들러·page 이벤트 핸들러를 붙잡는 가짜 브라우저.
-const recordingBrowser = ({ status, content, cookies = async () => [], version = '156.0.8078.114' }) => {
+const recordingBrowser = ({ status, content, cookies = async () => [], version = '156.0.8078.114', evaluate }) => {
   const rec = { contextOptions: [], contextHandlers: [], addedCookies: [], closedPages: 0, closedContexts: 0, routeHandler: undefined, pageHandlers: {}, emitNav: undefined };
   const mainFrame = {};
   const browser = {
@@ -1546,6 +1550,7 @@ const recordingBrowser = ({ status, content, cookies = async () => [], version =
           const page = {
             route: async (_pattern, handler) => { rec.routeHandler = handler; },
             close: async () => { rec.closedPages++; pages.delete(page); },
+            ...(evaluate ? { evaluate } : {}),
             on: (name, handler) => { rec.pageHandlers[name] = handler; },
             mainFrame: () => mainFrame,
             url: () => 'https://www.fmkorea.com/final',
@@ -1948,6 +1953,164 @@ test('goto 430 뒤 메인 프레임이 200 게시판으로 바뀌면 통과', as
   }
 });
 
+for (const abortOnBlock of [true, false]) {
+  test(`goto 430 뒤 200 으로 전환된 게시판이 HTML 상한을 넘으면 차단이 아니라 거부로 처리한다 (abortOnBlock=${abortOnBlock})`, async () => {
+    let rec;
+    let visited = '';
+    let reads = 0;
+    const tooDeep = `<html><body><a href="/8200002">통과 특가</a>${'<div>'.repeat(300)}</body></html>`;
+    const { browser, rec: r } = recordingBrowser({
+      status: 430,
+      evaluate: async () => ({ html: tooDeep, status: 200 }),
+      content: async () => {
+        // 첫 보드만 넘치는 페이지, 다음 보드는 정상 게시판.
+        if (++reads === 1) return BLANK;
+        rec.emitNav(200);
+        return visited.includes('deep') ? tooDeep : BOARD;
+      },
+    });
+    rec = r;
+    const newContext = browser.newContext;
+    browser.newContext = async (options) => {
+      const context = await newContext(options);
+      const newPage = context.newPage;
+      context.newPage = async () => {
+        const page = await newPage();
+        const goto = page.goto;
+        page.goto = async (url, gotoOptions) => {
+          visited = url;
+          return goto(url, gotoOptions);
+        };
+        return page;
+      };
+      return context;
+    };
+    const config = pwConfig({
+      abortOnBlock,
+      boardUrls: ['https://www.fmkorea.com/deep', 'https://www.fmkorea.com/hotdeal'],
+      playwrightNavigationTimeoutMs: 500,
+      playwrightChallengeWaitMs: 6000,
+      maxPagesPerPoll: 1,
+    });
+    __testing.installBrowser(browser, config);
+    try {
+      const { captured, result } = await withFakeChallengeClock(() => captureLog(() => fetchLatestPosts(config)));
+      const logs = parsedLogs(captured);
+      assert.equal(result.blocked, false);
+      assert.equal(result.posts.length, 1);
+      assert.equal(logs.filter((e) => e.event === 'monitor.fetch.blocked').length, 0);
+      assert.equal(logs.filter((e) => e.event === 'monitor.parse.html_rejected').length, 1);
+      // 게시판을 확인한 것이 아니므로 passed 가 아니다.
+      assert.equal(logs.find((e) => e.event === 'monitor.fetch.challenge').outcome, 'rejected');
+    } finally {
+      __testing.resetBrowser();
+    }
+  });
+
+  test(`상한을 넘어도 전환 증거가 없거나 마커가 남으면 차단이다 (abortOnBlock=${abortOnBlock})`, async () => {
+    const tooDeep = `<html><body>${'<div>'.repeat(300)}</body></html>`;
+    for (const body of [tooDeep, `${MARKER_HTML}${'<div>'.repeat(300)}`]) {
+      const { result, logs, counts } = await runStatusCase(430, [body], { waitMs: 6000, abortOnBlock });
+      assert.ok(result instanceof Error);
+      assert.equal(result instanceof AntiBotBlockedError, abortOnBlock);
+      assert.deepEqual(counts, { passed: 0, timeout: 1 });
+      assert.equal(logs.filter((e) => e.event === 'monitor.fetch.blocked').length, 1);
+    }
+  });
+}
+
+const OVER_LIMIT_NO_MARKER = `<html><body>잠시 기다리면 접속됩니다${'<div>'.repeat(300)}</body></html>`;
+
+const runLateNavigationCase = async ({ abortOnBlock, emitDuringRead }) => {
+  let rec;
+  const { browser, rec: r } = recordingBrowser({
+    status: 430,
+    content: async () => {
+      // 200 응답은 왔지만 문서는 아직 바뀌지 않아 이전 본문이 읽힌다.
+      if (emitDuringRead) rec.emitNav(200);
+      return OVER_LIMIT_NO_MARKER;
+    },
+    // 진단 수집 중(대기가 끝난 뒤) 200 이 관측된다.
+    cookies: async () => { rec.emitNav(200); return []; },
+    evaluate: async () => ({ html: OVER_LIMIT_NO_MARKER, status: 430 }),
+  });
+  rec = r;
+  const config = pwConfig({ abortOnBlock, playwrightNavigationTimeoutMs: 500, playwrightChallengeWaitMs: 6000, maxPagesPerPoll: 1 });
+  __testing.installBrowser(browser, config);
+  try {
+    const { captured, result } = await withFakeChallengeClock(() =>
+      captureLog(() => fetchLatestPosts(config).then((value) => value, (error) => error))
+    );
+    return { result, logs: parsedLogs(captured) };
+  } finally {
+    __testing.resetBrowser();
+  }
+};
+
+for (const abortOnBlock of [true, false]) {
+  for (const emitDuringRead of [false, true]) {
+    test(`이전 문서의 본문을 나중 200 으로 통과시키지 않는다 (abortOnBlock=${abortOnBlock}, 읽는 중=${emitDuringRead})`, async () => {
+      const { result, logs } = await runLateNavigationCase({ abortOnBlock, emitDuringRead });
+      assert.ok(result instanceof Error);
+      assert.equal(result instanceof AntiBotBlockedError, abortOnBlock);
+      assert.equal(logs.filter((e) => e.event === 'monitor.fetch.blocked').length, 1);
+      assert.equal(logs.filter((e) => e.event === 'monitor.parse.html_rejected').length, 0);
+    });
+  }
+}
+
+test('첫 판정의 문서 스냅샷이 응답하지 않으면 마감 초과로 브라우저를 버린다', async () => {
+  const { browser } = recordingBrowser({
+    status: 430,
+    content: async () => OVER_LIMIT_NO_MARKER,
+    evaluate: () => new Promise(() => {}),
+  });
+  const config = pwConfig({ abortOnBlock: true, playwrightNavigationTimeoutMs: 50, playwrightChallengeWaitMs: 6000, maxPagesPerPoll: 1 });
+  __testing.installBrowser(browser, config);
+  try {
+    const { captured, result } = await captureLog(() => fetchLatestPosts(config).then((value) => value, (error) => error));
+    assert.ok(result instanceof AntiBotBlockedError); // 430 증거는 그대로 남는다
+    assert.equal(parsedLogs(captured).filter((e) => e.event === 'monitor.fetch.deadline').length, 1);
+  } finally {
+    __testing.resetBrowser();
+  }
+});
+
+test('대기 중 판정은 남은 대기 시간을 받고, 그 시간을 넘기면 timeout 으로 끝난다', async () => {
+  let clock = 0;
+  const budgets = [];
+  const waited = await waitForChallengeToClear({ content: async () => 'x' }, 'x', {
+    maxWaitMs: 1000,
+    intervalMs: 400,
+    sleep: async (ms) => { clock += ms; },
+    now: () => clock,
+    isCleared: async (_body, remainingMs) => {
+      budgets.push(remainingMs);
+      if (budgets.length === 2) throw new DeadlineExceededError('document snapshot');
+      return false;
+    },
+  });
+  assert.deepEqual(budgets, [600, 200]);
+  assert.equal(waited.outcome, 'timeout');
+});
+
+test('파싱 중의 상한 거부가 아닌 오류는 HTML 거부로 삼키지 않고 그대로 던진다', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalCreate = adapter.createElement;
+  globalThis.fetch = async () => new Response(boardHtml, { status: 200 });
+  adapter.createElement = () => { throw new TypeError('adapter broke'); };
+  try {
+    const { captured, result } = await captureLog(() =>
+      fetchLatestPosts(guardConfig(['https://www.fmkorea.com/hotdeal'])).then((value) => value, (error) => error)
+    );
+    assert.ok(result instanceof TypeError, String(result));
+    assert.equal(parsedLogs(captured).filter((e) => e.event === 'monitor.parse.html_rejected').length, 0);
+  } finally {
+    adapter.createElement = originalCreate;
+    globalThis.fetch = originalFetch;
+  }
+});
+
 const nativeLifecycleBrowser = ({ content, goto, createDelayMs = 0, closeDelayMs = 0 } = {}) => {
   const targets = new Map([['preserved', { targetId: 'preserved', type: 'page' }]]);
   const closedTargets = [];
@@ -2047,5 +2210,127 @@ test('native outer deadline returns promptly while pending tab creation is clean
   } finally {
     __testing.setAttemptSlackMs(20_000);
     __testing.resetBrowser();
+  }
+});
+
+const guardConfig = (boardUrls) => ({
+  boardUrl: boardUrls[0],
+  boardUrls,
+  boardMirrorFallback: false,
+  ddosCheckCandidate: false,
+  crawlMode: 'http',
+  requestIntervalMs: 0,
+  requestTimeoutMs: 5000,
+  maxPagesPerPoll: 1,
+  maxItemsPerPoll: 30,
+});
+
+const boardHtml = `<html><body><table><tbody>
+  <tr><td class="title"><a href="/9564843258">삼다수 😀 특가 [3]</a></td><td><span class="time">12:30</span></td></tr>
+  <tr><td class="title"><a href="/9564843259">RTX 4080 오픈딜</a></td><td><time datetime="2026-01-02T03:04:05Z">어제</time></td></tr>
+</tbody></table></body></html>`;
+
+const unbounded = (html) => serialize(parse(html, { treeAdapter: adapter }), { treeAdapter: adapter });
+
+test('loadBoundedHtml parses normal and limit-sized pages exactly like unbounded parse5', () => {
+  for (const html of [
+    boardHtml,
+    `<ul>${'<li></li>'.repeat(2000)}</ul>`,
+    `${'<b>'.repeat(250)}x`,
+  ]) {
+    assert.equal(loadBoundedHtml(html).html(), unbounded(html));
+  }
+});
+
+test('loadBoundedHtml rejects oversized, deeply nested and very wide documents', () => {
+  assert.throws(() => loadBoundedHtml('x'.repeat(5_000_001)), /too large/);
+  assert.throws(() => loadBoundedHtml('<b>'.repeat(20_000)), /nested too deeply/);
+  assert.throws(() => loadBoundedHtml(`<a>${'<i></i>'.repeat(2001)}</a>`), /too many sibling/);
+});
+
+test('loadBoundedHtml replaces lone surrogates that would crash parse5', () => {
+  assert.equal(loadBoundedHtml('<p>\uDC00\uDC00</p>')('p').text(), '\uFFFD\uFFFD');
+});
+
+test('fetchLatestPosts skips a hostile board page and keeps collecting from the others', async () => {
+  const originalFetch = globalThis.fetch;
+  const hostile = `<a href="/9564843000">${'<b>'.repeat(20_000)}deep</a>`;
+  // Response 는 UTF-8 로 바꾸며 surrogate 를 없애므로, 브라우저 content() 처럼 문자열을 그대로 돌려준다.
+  globalThis.fetch = async (url) => ({
+    ok: true,
+    status: 200,
+    text: async () => (String(url).includes('hostile') ? hostile : boardHtml),
+  });
+
+  try {
+    const { posts } = await fetchLatestPosts(guardConfig([
+      'https://www.fmkorea.com/hostile',
+      'https://www.fmkorea.com/hotdeal',
+    ]));
+    assert.deepStrictEqual(posts.map((post) => [post.id, post.title]), [
+      ['fmkorea-post:9564843258', '삼다수 😀 특가 [3]'],
+      ['fmkorea-post:9564843259', 'RTX 4080 오픈딜'],
+    ]);
+    await assert.rejects(
+      fetchLatestPosts(guardConfig(['https://www.fmkorea.com/hostile'])),
+      /rejected html: html nested too deeply/,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('loadBoundedHtml limits: element depth 256/257, siblings 2000/2001, length limit/limit+1', () => {
+  // html(1) > body(2) > div(3..)
+  const divs = (depth) => '<div>'.repeat(depth - 2);
+  assert.ok(loadBoundedHtml(`${divs(256)}text<!--comment-->`));
+  assert.throws(() => loadBoundedHtml(divs(257)), /nested too deeply/);
+  // 빈 요소는 파서 스택에 쌓이지 않아 완성된 트리에서 잡는다.
+  assert.ok(loadBoundedHtml(`${divs(255)}<br>`));
+  assert.throws(() => loadBoundedHtml(`${divs(256)}<br>`), /nested too deeply/);
+
+  assert.ok(loadBoundedHtml(`<ul>${'<li></li> <!---->'.repeat(2000)}</ul>`));
+  assert.throws(() => loadBoundedHtml(`<ul>${'<li></li>'.repeat(2001)}</ul>`), /too many sibling/);
+  // foster parenting 으로 table 앞에 들어가는 요소도 센다(table 이 body 의 자식 하나를 차지한다).
+  assert.ok(loadBoundedHtml(`<table>${'<i></i>'.repeat(1999)}`));
+  assert.throws(() => loadBoundedHtml(`<table>${'<i></i>'.repeat(2000)}`), /too many sibling/);
+
+  assert.ok(loadBoundedHtml('x'.repeat(5_000_000)));
+  assert.throws(() => loadBoundedHtml('x'.repeat(5_000_001)), /too large/);
+});
+
+test('loadBoundedHtml keeps the DOM of misnested and table markup identical to unbounded parse5', () => {
+  for (const html of [
+    boardHtml,
+    '<b><p>1</b>2</p><a href="/1"><div><a href="/2">3</a></div></a>',
+    '<table><div>fostered</div>text<tr><td><b>x</table>y',
+    '<template><tr><td>t</td></tr></template><select><option>a<option>b</select><svg><g/></svg>',
+  ]) {
+    assert.equal(loadBoundedHtml(html).html(), unbounded(html));
+  }
+});
+
+// <p> 안에 닫지 않은 서식 태그를 쌓으면 이후 <p> 마다 parse5 가 전부 다시 만든다.
+const formattingBomb = (blocks) =>
+  `<p>${Array.from({ length: 240 }, (_, i) => `<b a=${i}>`).join('')}</p>` +
+  `<div>${'<p>x</p>'.repeat(1999)}</div>`.repeat(blocks);
+
+test('loadBoundedHtml limits total elements: 50000/50001, including recreated formatting elements', () => {
+  // html·head·body 3개 + div 26개 + i
+  const page = (elements) => {
+    let rest = elements - 3 - 26;
+    let html = '';
+    for (let i = 0; i < 26; i += 1) {
+      const n = Math.min(rest, 1999);
+      html += `<div>${'<i></i>'.repeat(n)}</div>`;
+      rest -= n;
+    }
+    assert.equal(rest, 0);
+    return html;
+  };
+  assert.equal(loadBoundedHtml(page(50_000))('*').length, 50_000);
+  assert.throws(() => loadBoundedHtml(page(50_001)), { name: 'HtmlRejectedError', message: /too many elements/ });
+  for (const blocks of [1, 10]) {
+    assert.throws(() => loadBoundedHtml(formattingBomb(blocks)), /too many elements/);
   }
 });
