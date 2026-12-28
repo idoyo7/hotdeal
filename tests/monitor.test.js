@@ -1312,12 +1312,12 @@ const challengeCounts = async () => {
   };
 };
 
-const runStatusCase = async (status, contents, { waitMs = 30000 } = {}) => {
+const runStatusCase = async (status, contents, { waitMs = 30000, abortOnBlock = true } = {}) => {
   const { metrics } = await import('../dist/metrics.js');
   metrics.reset();
   let n = 0;
   let reads = 0;
-  const config = pwConfig({ playwrightNavigationTimeoutMs: 500, playwrightChallengeWaitMs: waitMs, maxPagesPerPoll: 1 });
+  const config = pwConfig({ abortOnBlock, playwrightNavigationTimeoutMs: 500, playwrightChallengeWaitMs: waitMs, maxPagesPerPoll: 1 });
   __testing.installBrowser(
     fakeBrowser(
       statusPage(status, async () => {
@@ -1951,6 +1951,69 @@ test('goto 430 뒤 메인 프레임이 200 게시판으로 바뀌면 통과', as
   }
 });
 
+for (const abortOnBlock of [true, false]) {
+  test(`goto 430 뒤 200 으로 전환된 게시판이 HTML 상한을 넘으면 차단이 아니라 거부로 처리한다 (abortOnBlock=${abortOnBlock})`, async () => {
+    let rec;
+    let visited = '';
+    let reads = 0;
+    const tooDeep = `<html><body><a href="/8200002">통과 특가</a>${'<div>'.repeat(300)}</body></html>`;
+    const { browser, rec: r } = recordingBrowser({
+      status: 430,
+      content: async () => {
+        // 첫 보드만 넘치는 페이지, 다음 보드는 정상 게시판.
+        if (++reads === 1) return BLANK;
+        rec.emitNav(200);
+        return visited.includes('deep') ? tooDeep : BOARD;
+      },
+    });
+    rec = r;
+    const newContext = browser.newContext;
+    browser.newContext = async (options) => {
+      const context = await newContext(options);
+      const newPage = context.newPage;
+      context.newPage = async () => {
+        const page = await newPage();
+        const goto = page.goto;
+        page.goto = async (url, gotoOptions) => {
+          visited = url;
+          return goto(url, gotoOptions);
+        };
+        return page;
+      };
+      return context;
+    };
+    const config = pwConfig({
+      abortOnBlock,
+      boardUrls: ['https://www.fmkorea.com/deep', 'https://www.fmkorea.com/hotdeal'],
+      playwrightNavigationTimeoutMs: 500,
+      playwrightChallengeWaitMs: 6000,
+      maxPagesPerPoll: 1,
+    });
+    __testing.installBrowser(browser, config);
+    try {
+      const { captured, result } = await withFakeChallengeClock(() => captureLog(() => fetchLatestPosts(config)));
+      const logs = parsedLogs(captured);
+      assert.equal(result.blocked, false);
+      assert.equal(result.posts.length, 1);
+      assert.equal(logs.filter((e) => e.event === 'monitor.fetch.blocked').length, 0);
+      assert.equal(logs.filter((e) => e.event === 'monitor.parse.html_rejected').length, 1);
+    } finally {
+      __testing.resetBrowser();
+    }
+  });
+
+  test(`상한을 넘어도 전환 증거가 없거나 마커가 남으면 차단이다 (abortOnBlock=${abortOnBlock})`, async () => {
+    const tooDeep = `<html><body>${'<div>'.repeat(300)}</body></html>`;
+    for (const body of [tooDeep, `${MARKER_HTML}${'<div>'.repeat(300)}`]) {
+      const { result, logs, counts } = await runStatusCase(430, [body], { waitMs: 6000, abortOnBlock });
+      assert.ok(result instanceof Error);
+      assert.equal(result instanceof AntiBotBlockedError, abortOnBlock);
+      assert.deepEqual(counts, { passed: 0, timeout: 1 });
+      assert.equal(logs.filter((e) => e.event === 'monitor.fetch.blocked').length, 1);
+    }
+  });
+}
+
 const nativeLifecycleBrowser = ({ content, goto, createDelayMs = 0, closeDelayMs = 0 } = {}) => {
   const targets = new Map([['preserved', { targetId: 'preserved', type: 'page' }]]);
   const closedTargets = [];
@@ -2115,5 +2178,37 @@ test('fetchLatestPosts skips a hostile board page and keeps collecting from the 
     );
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('loadBoundedHtml limits: element depth 256/257, siblings 2000/2001, length limit/limit+1', () => {
+  // html(1) > body(2) > div(3..)
+  const divs = (depth) => '<div>'.repeat(depth - 2);
+  assert.ok(loadBoundedHtml(`${divs(256)}text<!--comment-->`));
+  assert.throws(() => loadBoundedHtml(divs(257)), /nested too deeply/);
+  // 빈 요소는 파서 스택에 쌓이지 않아 완성된 트리에서 잡는다.
+  assert.ok(loadBoundedHtml(`${divs(255)}<br>`));
+  assert.throws(() => loadBoundedHtml(`${divs(256)}<br>`), /nested too deeply/);
+
+  assert.ok(loadBoundedHtml(`<ul>${'<li></li> <!---->'.repeat(2000)}</ul>`));
+  assert.throws(() => loadBoundedHtml(`<ul>${'<li></li>'.repeat(2001)}</ul>`), /too many sibling/);
+  // foster parenting 으로 table 앞에 들어가는 요소도 센다(table 이 body 의 자식 하나를 차지한다).
+  assert.ok(loadBoundedHtml(`<table>${'<i></i>'.repeat(1999)}`));
+  assert.throws(() => loadBoundedHtml(`<table>${'<i></i>'.repeat(2000)}`), /too many sibling/);
+
+  assert.ok(loadBoundedHtml('x'.repeat(5_000_000)));
+  assert.throws(() => loadBoundedHtml('x'.repeat(5_000_001)), /too large/);
+});
+
+test('loadBoundedHtml keeps the DOM of misnested and table markup identical to cheerio', () => {
+  for (const html of [
+    boardHtml,
+    '<b><p>1</b>2</p><a href="/1"><div><a href="/2">3</a></div></a>',
+    '<table><div>fostered</div>text<tr><td><b>x</table>y',
+    '<template><tr><td>t</td></tr></template><select><option>a<option>b</select><svg><g/></svg>',
+  ]) {
+    const $ = loadBoundedHtml(html);
+    assert.equal($.html(), load(html).html());
+    assert.equal($('<p>later</p>').text(), 'later');
   }
 });

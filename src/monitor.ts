@@ -1,4 +1,5 @@
 import { load, type CheerioAPI } from 'cheerio';
+import { adapter as htmlTreeAdapter } from 'parse5-htmlparser2-tree-adapter';
 import type { Browser, BrowserContext, CDPSession, Page } from 'playwright-core';
 import { AppConfig } from './config.js';
 import { HotdealPost } from './types.js';
@@ -177,34 +178,84 @@ const MAX_HTML_LENGTH = 5_000_000;
 const MAX_DOM_DEPTH = 256;
 const MAX_ELEMENT_CHILDREN = 2000;
 
-/** 외부에서 받은 HTML 은 반드시 이 함수로 파싱한다. 상한을 넘으면 던진다. */
+/** loadBoundedHtml 이 상한 때문에 파싱을 거부했다. 안티봇 차단과는 구분한다. */
+export class HtmlRejectedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HtmlRejectedError';
+  }
+}
+
+const tooDeep = (): HtmlRejectedError => new HtmlRejectedError(`html nested too deeply: > ${MAX_DOM_DEPTH}`);
+
+/** 외부에서 받은 HTML 은 반드시 이 함수로 파싱한다. 상한을 넘으면 HtmlRejectedError 를 던진다. */
 export const loadBoundedHtml = (html: string): CheerioAPI => {
   if (html.length > MAX_HTML_LENGTH) {
-    throw new Error(`html too large: ${html.length} > ${MAX_HTML_LENGTH}`);
+    throw new HtmlRejectedError(`html too large: ${html.length} > ${MAX_HTML_LENGTH}`);
   }
-  // 정상 문자열(surrogate pair)은 그대로 두고 짝 없는 것만 U+FFFD 로 바꾼다.
-  const $ = load(html.replace(/\p{Surrogate}/gu, '\uFFFD'));
 
+  // parse5 는 깊은 중첩·foster parenting 에서 입력 길이의 제곱 시간이 걸려, 파싱이 끝난 뒤의 검사로는 막지 못한다.
+  // 트리를 만드는 도중에 열린 요소 수와 부모별 자식 요소 수를 세어 넘는 즉시 끊는다.
+  let openElements = 0;
+  const elementChildren = new WeakMap<object, number>();
+  type Adapter = typeof htmlTreeAdapter;
+  const countChild = (parent: object, child: Parameters<Adapter['appendChild']>[1], delta: 1 | -1): void => {
+    if (!htmlTreeAdapter.isElementNode(child)) {
+      return;
+    }
+    const count = (elementChildren.get(parent) ?? 0) + delta;
+    if (count > MAX_ELEMENT_CHILDREN) {
+      throw new HtmlRejectedError(`html has too many sibling elements: > ${MAX_ELEMENT_CHILDREN}`);
+    }
+    elementChildren.set(parent, count);
+  };
+  const treeAdapter: Adapter = {
+    ...htmlTreeAdapter,
+    appendChild(parent, child) {
+      countChild(parent, child, 1);
+      htmlTreeAdapter.appendChild(parent, child);
+    },
+    insertBefore(parent, child, reference) {
+      countChild(parent, child, 1);
+      htmlTreeAdapter.insertBefore(parent, child, reference);
+    },
+    detachNode(node) {
+      if (node.parent) {
+        countChild(node.parent, node, -1);
+      }
+      htmlTreeAdapter.detachNode(node);
+    },
+    onItemPush() {
+      openElements += 1;
+      if (openElements > MAX_DOM_DEPTH) {
+        throw tooDeep();
+      }
+    },
+    onItemPop() {
+      openElements -= 1;
+    },
+  };
+  // 정상 문자열(surrogate pair)은 그대로 두고 짝 없는 것만 U+FFFD 로 바꾼다.
+  const $ = load(html.replace(/\p{Surrogate}/gu, '\uFFFD'), { treeAdapter });
+  // adapter 는 반환한 $ 에 남는다. 파서 스택 계수는 이번 파싱에만 쓴다.
+  delete treeAdapter.onItemPush;
+  delete treeAdapter.onItemPop;
+
+  // 빈 요소(void)나 파서가 옮긴 노드는 열린 요소 수와 어긋나므로 완성된 트리의 요소 깊이를 다시 본다.
   // 검사 자체가 스택을 넘지 않도록 재귀 없이 순회한다.
   const root = $.root()[0]!;
   const stack: Array<{ node: typeof root | (typeof root)['children'][number]; depth: number }> = [{ node: root, depth: 0 }];
   while (stack.length > 0) {
     const { node, depth } = stack.pop()!;
-    if (depth > MAX_DOM_DEPTH) {
-      throw new Error(`html nested too deeply: > ${MAX_DOM_DEPTH}`);
-    }
     if (!('children' in node)) {
       continue;
     }
-    let elementChildren = 0;
     for (const child of node.children) {
-      if ('children' in child) {
-        elementChildren += 1;
+      const childDepth = 'attribs' in child ? depth + 1 : depth;
+      if (childDepth > MAX_DOM_DEPTH) {
+        throw tooDeep();
       }
-      stack.push({ node: child, depth: depth + 1 });
-    }
-    if (elementChildren > MAX_ELEMENT_CHILDREN) {
-      throw new Error(`html has too many sibling elements: > ${MAX_ELEMENT_CHILDREN}`);
+      stack.push({ node: child, depth: childDepth });
     }
   }
   return $;
@@ -941,11 +992,13 @@ const fetchCandidateByPlaywright = async (
   }
 };
 
-const looksLikeBoardPage = (body: string, url: string, config: AppConfig): boolean => {
+type BoardPageCheck = 'board' | 'not_board' | 'rejected';
+
+const checkBoardPage = (body: string, url: string, config: AppConfig): BoardPageCheck => {
   try {
-    return extractWithFallback(loadBoundedHtml(body), url, config).length > 0;
-  } catch {
-    return false;
+    return extractWithFallback(loadBoundedHtml(body), url, config).length > 0 ? 'board' : 'not_board';
+  } catch (error) {
+    return error instanceof HtmlRejectedError ? 'rejected' : 'not_board';
   }
 };
 
@@ -983,7 +1036,10 @@ type ObservedRequest = {
 type AttemptObservation = {
   /** true 가 되면 라우트 핸들러가 image/media/font 도 통과시킨다(차단·확인 페이지 감지 시). */
   resourcesUnblocked: boolean;
-  /** 진단용: 메인 프레임 navigation 응답 중 가장 마지막 것의 상태코드. 차단 판정에는 쓰지 않는다. */
+  /**
+   * 메인 프레임 navigation 응답 중 가장 마지막 것의 상태코드. 진단용이며, 본문이 HTML 상한에 걸려
+   * 게시판인지 확인할 수 없을 때만 챌린지를 벗어났는지 보는 근거로 쓴다.
+   */
   lastMainStatus?: number;
   /** 리소스 차단 해제 전에 모니터가 abort 한 요청 수(requests 는 60건 상한이라 따로 센다). */
   abortedBeforeUnblock: number;
@@ -1274,9 +1330,18 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
     // 통과 판정: 마커가 없어야 하고, 차단 상태코드로 시작한 시도는 게시판 본문까지 요구한다.
     // (상태코드가 정상이었던 시도는 기존대로 마커 소멸만으로 통과 — 마커가 있던 200 페이지가
     // 게시판이 아닌 곳으로 넘어가도 곧바로 파싱 0건 실패로 이어져 안전 측이므로 기준을 늘리지 않았다.)
+    // 상한에 걸려 파싱하지 못하는 본문은 메인 프레임이 이후 2xx 로 다시 응답했을 때만 전환으로 인정해
+    // 넘긴다(거부는 fetchFromBoardSource 가 처리). 그런 응답이 없으면 차단 증거가 남은 것으로 본다.
+    const reachedBoard = (candidate: string): boolean => {
+      const check = checkBoardPage(candidate, candidateUrl, config);
+      if (check !== 'rejected') {
+        return check === 'board';
+      }
+      const status = observation.lastMainStatus ?? 0;
+      return status >= 200 && status < 300;
+    };
     const isCleared = (candidate: string): boolean =>
-      findBlockMarker(candidate) === undefined &&
-      (statusMarker === undefined || looksLikeBoardPage(candidate, candidateUrl, config));
+      findBlockMarker(candidate) === undefined && (statusMarker === undefined || reachedBoard(candidate));
     // 대기 진입 조건은 "마커가 보임"이 아니라 "통과가 아직 확인되지 않음"이다. 430 대기형 중간
     // 페이지는 JS 로 스스로 새로고침하는 중이라 content() 를 읽는 시점에 마커가 이미 없을 수 있다.
     const enteredWait = !isCleared(body) && challengeWaitMs > 0;
@@ -1322,7 +1387,7 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
     // 본문이 실제 게시판 페이지로 파싱돼야 한다(기존 파서가 게시글 1건 이상). 상태코드가
     // 정상이었던 시도는 마커 부재만으로 정상이다. 상태코드 차단 + 게시판 아님이면 본문 내용과
     // 무관하게 blocked.
-    const cleared = marker === undefined && (statusMarker === undefined || looksLikeBoardPage(body, candidateUrl, config));
+    const cleared = marker === undefined && (statusMarker === undefined || reachedBoard(body));
     if (cleared) {
       progress.sawMarker = false;
       progress.body = body;
@@ -1743,7 +1808,7 @@ const fetchFromBoardSource = async (
           // 거부한 페이지는 0건 페이지와 같게 다룬다 — 다음 후보·미러·보드는 계속 시도한다.
           const reason = error instanceof Error ? error.message : String(error);
           logger.warn('rejected board html before extraction', {
-            event: 'monitor.parse.rejected',
+            event: 'monitor.parse.html_rejected',
             reason,
             url: candidateUrl,
           });
