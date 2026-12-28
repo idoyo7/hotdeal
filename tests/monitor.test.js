@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { load } from 'cheerio';
+
 import {
   AntiBotBlockedError,
   collectUrlCandidates,
@@ -10,6 +12,7 @@ import {
   findMatchingPosts,
   waitForChallengeToClear,
   extractChallengeSnippet,
+  loadBoundedHtml,
   raceWithDeadline,
   DeadlineExceededError,
   __testing,
@@ -2047,5 +2050,70 @@ test('native outer deadline returns promptly while pending tab creation is clean
   } finally {
     __testing.setAttemptSlackMs(20_000);
     __testing.resetBrowser();
+  }
+});
+
+const guardConfig = (boardUrls) => ({
+  boardUrl: boardUrls[0],
+  boardUrls,
+  boardMirrorFallback: false,
+  ddosCheckCandidate: false,
+  crawlMode: 'http',
+  requestIntervalMs: 0,
+  requestTimeoutMs: 5000,
+  maxPagesPerPoll: 1,
+  maxItemsPerPoll: 30,
+});
+
+const boardHtml = `<html><body><table><tbody>
+  <tr><td class="title"><a href="/9564843258">삼다수 😀 특가 [3]</a></td><td><span class="time">12:30</span></td></tr>
+  <tr><td class="title"><a href="/9564843259">RTX 4080 오픈딜</a></td><td><time datetime="2026-01-02T03:04:05Z">어제</time></td></tr>
+</tbody></table></body></html>`;
+
+test('loadBoundedHtml parses normal and limit-sized pages exactly like cheerio', () => {
+  for (const html of [
+    boardHtml,
+    `<ul>${'<li></li>'.repeat(2000)}</ul>`,
+    `${'<b>'.repeat(250)}x`,
+  ]) {
+    assert.equal(loadBoundedHtml(html).html(), load(html).html());
+  }
+});
+
+test('loadBoundedHtml rejects oversized, deeply nested and very wide documents', () => {
+  assert.throws(() => loadBoundedHtml('x'.repeat(5_000_001)), /too large/);
+  assert.throws(() => loadBoundedHtml('<b>'.repeat(20_000)), /nested too deeply/);
+  assert.throws(() => loadBoundedHtml(`<a>${'<i></i>'.repeat(2001)}</a>`), /too many sibling/);
+});
+
+test('loadBoundedHtml replaces lone surrogates that would crash parse5', () => {
+  assert.equal(loadBoundedHtml('<p>\uDC00\uDC00</p>')('p').text(), '\uFFFD\uFFFD');
+});
+
+test('fetchLatestPosts skips a hostile board page and keeps collecting from the others', async () => {
+  const originalFetch = globalThis.fetch;
+  const hostile = `<a href="/9564843000">${'<b>'.repeat(20_000)}deep</a>`;
+  // Response 는 UTF-8 로 바꾸며 surrogate 를 없애므로, 브라우저 content() 처럼 문자열을 그대로 돌려준다.
+  globalThis.fetch = async (url) => ({
+    ok: true,
+    status: 200,
+    text: async () => (String(url).includes('hostile') ? hostile : boardHtml),
+  });
+
+  try {
+    const { posts } = await fetchLatestPosts(guardConfig([
+      'https://www.fmkorea.com/hostile',
+      'https://www.fmkorea.com/hotdeal',
+    ]));
+    assert.deepStrictEqual(posts.map((post) => [post.id, post.title]), [
+      ['fmkorea-post:9564843258', '삼다수 😀 특가 [3]'],
+      ['fmkorea-post:9564843259', 'RTX 4080 오픈딜'],
+    ]);
+    await assert.rejects(
+      fetchLatestPosts(guardConfig(['https://www.fmkorea.com/hostile'])),
+      /rejected html: html nested too deeply/,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });

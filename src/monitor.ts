@@ -170,6 +170,46 @@ const MAX_PARENT_DEPTH = 4;
 // 항상 한글 차단 문구를 동반하므로 그 문구만 신호로 남긴다.
 const ANTI_BOT_MARKERS = ['에펨코리아 보안 시스템', '수동 접속 갱신'];
 
+// 외부 HTML 파싱 상한. cheerio 1.2.0 이 쓰는 parse5 7·domutils 3 에는 수정판이 없어 입력 쪽에서 막는다.
+// parse5: 짝 없는 low surrogate 2개에 RangeError(GHSA-wp8c-jm64-5g84). domutils: 깊은 중첩에 .text() 스택 초과
+// (GHSA-f3vc-4w2g-4762), 중첩·형제가 많으면 .find() 가 이벤트 루프를 붙든다(GHSA-42h4-gpjh-8xhf, GHSA-qx47-vpjg-465w).
+const MAX_HTML_LENGTH = 5_000_000;
+const MAX_DOM_DEPTH = 256;
+const MAX_ELEMENT_CHILDREN = 2000;
+
+/** 외부에서 받은 HTML 은 반드시 이 함수로 파싱한다. 상한을 넘으면 던진다. */
+export const loadBoundedHtml = (html: string): CheerioAPI => {
+  if (html.length > MAX_HTML_LENGTH) {
+    throw new Error(`html too large: ${html.length} > ${MAX_HTML_LENGTH}`);
+  }
+  // 정상 문자열(surrogate pair)은 그대로 두고 짝 없는 것만 U+FFFD 로 바꾼다.
+  const $ = load(html.replace(/\p{Surrogate}/gu, '\uFFFD'));
+
+  // 검사 자체가 스택을 넘지 않도록 재귀 없이 순회한다.
+  const root = $.root()[0]!;
+  const stack: Array<{ node: typeof root | (typeof root)['children'][number]; depth: number }> = [{ node: root, depth: 0 }];
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop()!;
+    if (depth > MAX_DOM_DEPTH) {
+      throw new Error(`html nested too deeply: > ${MAX_DOM_DEPTH}`);
+    }
+    if (!('children' in node)) {
+      continue;
+    }
+    let elementChildren = 0;
+    for (const child of node.children) {
+      if ('children' in child) {
+        elementChildren += 1;
+      }
+      stack.push({ node: child, depth: depth + 1 });
+    }
+    if (elementChildren > MAX_ELEMENT_CHILDREN) {
+      throw new Error(`html has too many sibling elements: > ${MAX_ELEMENT_CHILDREN}`);
+    }
+  }
+  return $;
+};
+
 const toIso = (value: Date): string => value.toISOString();
 
 export const normalizeKeywordText = (value: string): string =>
@@ -656,7 +696,7 @@ const CHALLENGE_SNIPPET_LENGTH = 400;
 /** 챌린지 페이지 진단용: <title> 과 태그를 걷어낸 본문 앞부분. */
 export const extractChallengeSnippet = (html: string): { title: string; snippet: string } => {
   try {
-    const $ = load(html);
+    const $ = loadBoundedHtml(html);
     const title = $('title').first().text().replace(/\s+/g, ' ').trim();
     $('script, style, noscript').remove();
     const snippet = $('body').text().replace(/\s+/g, ' ').trim().slice(0, CHALLENGE_SNIPPET_LENGTH);
@@ -903,7 +943,7 @@ const fetchCandidateByPlaywright = async (
 
 const looksLikeBoardPage = (body: string, url: string, config: AppConfig): boolean => {
   try {
-    return extractWithFallback(load(body), url, config).length > 0;
+    return extractWithFallback(loadBoundedHtml(body), url, config).length > 0;
   } catch {
     return false;
   }
@@ -974,7 +1014,7 @@ const buildChallengeDiagnostics = async (
     if (!parsed) {
       throw new Error('no time left to parse');
     }
-    const $ = load(html.slice(0, DIAGNOSTICS_MAX_PARSE_CHARS));
+    const $ = loadBoundedHtml(html.slice(0, DIAGNOSTICS_MAX_PARSE_CHARS));
     title = $('title').first().text().replace(/\s+/g, ' ').trim().slice(0, DIAGNOSTICS_TITLE_LENGTH);
     metaRefresh = $('meta')
       .toArray()
@@ -1696,7 +1736,20 @@ const fetchFromBoardSource = async (
           continue;
         }
 
-        const $ = load(fetched.body);
+        let $: CheerioAPI;
+        try {
+          $ = loadBoundedHtml(fetched.body);
+        } catch (error) {
+          // 거부한 페이지는 0건 페이지와 같게 다룬다 — 다음 후보·미러·보드는 계속 시도한다.
+          const reason = error instanceof Error ? error.message : String(error);
+          logger.warn('rejected board html before extraction', {
+            event: 'monitor.parse.rejected',
+            reason,
+            url: candidateUrl,
+          });
+          attempts.push(`${requestSummary} rejected html: ${reason}`);
+          continue;
+        }
         const all = extractWithFallback($, activeBoardUrl, config);
         const newPosts = all.filter((post) => {
           if (seen.has(post.id)) {
