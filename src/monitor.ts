@@ -783,8 +783,9 @@ export const waitForChallengeToClear = async (
   options: {
     maxWaitMs: number;
     intervalMs?: number;
-    /** 통과 판정. 기본은 마커가 없어졌는지. 상태코드 차단으로 시작한 시도는 게시판 본문까지 요구한다. */
-    isCleared?: (body: string) => boolean | Promise<boolean>;
+    /** 통과 판정. 기본은 마커가 없어졌는지. 상태코드 차단으로 시작한 시도는 게시판 본문까지 요구한다.
+     * remainingMs 안에 끝내야 하며, 넘기면 DeadlineExceededError 를 던져 대기를 끝낸다. */
+    isCleared?: (body: string, remainingMs: number) => boolean | Promise<boolean>;
     sleep?: (ms: number) => Promise<void>;
     now?: () => number;
   }
@@ -811,8 +812,15 @@ export const waitForChallengeToClear = async (
       }
       continue;
     }
-    if (await isCleared(body)) {
-      return { body, outcome: 'passed', waitedMs: now() - startedAt };
+    try {
+      if (await isCleared(body, Math.max(0, options.maxWaitMs - (now() - startedAt)))) {
+        return { body, outcome: 'passed', waitedMs: now() - startedAt };
+      }
+    } catch (error) {
+      if (error instanceof DeadlineExceededError) {
+        break;
+      }
+      throw error;
     }
   }
 
@@ -1343,7 +1351,7 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
     // 게시판이 아닌 곳으로 넘어가도 곧바로 파싱 0건 실패로 이어져 안전 측이므로 기준을 늘리지 않았다.)
     // 상한에 걸린 본문은 그 문서가 2xx 였는지 알아야 한다. 따로 관측한 lastMainStatus 는 본문보다 새 문서의
     // 것일 수 있어, 본문과 상태코드를 evaluate 한 번으로 같은 문서에서 읽는다. 읽지 못하면 차단 증거를 유지한다.
-    const judge = async (candidate: string): Promise<ChallengeVerdict> => {
+    const judge = async (candidate: string, timeoutMs: number): Promise<ChallengeVerdict> => {
       if (findBlockMarker(candidate) !== undefined) {
         return { kind: 'pending' };
       }
@@ -1361,7 +1369,7 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
             status: (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined)
               ?.responseStatus ?? 0,
           })),
-          config.playwrightNavigationTimeoutMs,
+          timeoutMs,
           'document snapshot'
         );
         if (snapshot.status < 200 || snapshot.status >= 300 || findBlockMarker(snapshot.html) !== undefined) {
@@ -1369,14 +1377,18 @@ const fetchCandidateByPlaywrightUnbounded: PlaywrightInner = async (
         }
         const current = checkBoardPage(snapshot.html, candidateUrl, config);
         return current === 'not_board' ? { kind: 'pending' } : { kind: current, body: snapshot.html };
-      } catch {
+      } catch (error) {
+        // 문서 전환 중 예외는 다음 읽기에 맡기고, 응답 없는 브라우저는 page.content() 와 같게 마감 초과로 다룬다.
+        if (error instanceof DeadlineExceededError) {
+          throw error;
+        }
         return { kind: 'pending' };
       }
     };
     // 판정은 본문마다 한 번만 한다. verdict 는 마지막으로 판정한 본문의 것이고 이후 다시 판정하지 않는다.
-    let verdict = await judge(body);
-    const isCleared = async (candidate: string): Promise<boolean> => {
-      verdict = await judge(candidate);
+    let verdict = await judge(body, config.playwrightNavigationTimeoutMs);
+    const isCleared = async (candidate: string, remainingMs: number): Promise<boolean> => {
+      verdict = await judge(candidate, Math.min(remainingMs, config.playwrightNavigationTimeoutMs));
       return verdict.kind !== 'pending';
     };
     // 대기 진입 조건은 "마커가 보임"이 아니라 "통과가 아직 확인되지 않음"이다. 430 대기형 중간

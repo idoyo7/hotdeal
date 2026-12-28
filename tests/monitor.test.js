@@ -2059,6 +2059,41 @@ for (const abortOnBlock of [true, false]) {
   }
 }
 
+test('첫 판정의 문서 스냅샷이 응답하지 않으면 마감 초과로 브라우저를 버린다', async () => {
+  const { browser } = recordingBrowser({
+    status: 430,
+    content: async () => OVER_LIMIT_NO_MARKER,
+    evaluate: () => new Promise(() => {}),
+  });
+  const config = pwConfig({ abortOnBlock: true, playwrightNavigationTimeoutMs: 50, playwrightChallengeWaitMs: 6000, maxPagesPerPoll: 1 });
+  __testing.installBrowser(browser, config);
+  try {
+    const { captured, result } = await captureLog(() => fetchLatestPosts(config).then((value) => value, (error) => error));
+    assert.ok(result instanceof AntiBotBlockedError); // 430 증거는 그대로 남는다
+    assert.equal(parsedLogs(captured).filter((e) => e.event === 'monitor.fetch.deadline').length, 1);
+  } finally {
+    __testing.resetBrowser();
+  }
+});
+
+test('대기 중 판정은 남은 대기 시간을 받고, 그 시간을 넘기면 timeout 으로 끝난다', async () => {
+  let clock = 0;
+  const budgets = [];
+  const waited = await waitForChallengeToClear({ content: async () => 'x' }, 'x', {
+    maxWaitMs: 1000,
+    intervalMs: 400,
+    sleep: async (ms) => { clock += ms; },
+    now: () => clock,
+    isCleared: async (_body, remainingMs) => {
+      budgets.push(remainingMs);
+      if (budgets.length === 2) throw new DeadlineExceededError('document snapshot');
+      return false;
+    },
+  });
+  assert.deepEqual(budgets, [600, 200]);
+  assert.equal(waited.outcome, 'timeout');
+});
+
 test('파싱 중의 상한 거부가 아닌 오류는 HTML 거부로 삼키지 않고 그대로 던진다', async () => {
   const originalFetch = globalThis.fetch;
   const originalCreate = adapter.createElement;
