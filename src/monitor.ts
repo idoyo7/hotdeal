@@ -177,6 +177,9 @@ const ANTI_BOT_MARKERS = ['에펨코리아 보안 시스템', '수동 접속 갱
 const MAX_HTML_LENGTH = 5_000_000;
 const MAX_DOM_DEPTH = 256;
 const MAX_ELEMENT_CHILDREN = 2000;
+// 문서 전체에서 파서가 만드는 요소 수(닫지 않은 서식 태그를 다시 만든 것 포함). 위 두 상한 안에서도
+// 서식 요소 재생성으로 입력 18KB 가 요소 48만 개가 되고, 200KB 안팎이면 힙이 바닥난다.
+const MAX_ELEMENTS = 50_000;
 
 /** loadBoundedHtml 이 상한 때문에 파싱을 거부했다. 안티봇 차단과는 구분한다. */
 export class HtmlRejectedError extends Error {
@@ -197,6 +200,7 @@ export const loadBoundedHtml = (html: string): CheerioAPI => {
   // parse5 는 깊은 중첩·foster parenting 에서 입력 길이의 제곱 시간이 걸려, 파싱이 끝난 뒤의 검사로는 막지 못한다.
   // 트리를 만드는 도중에 열린 요소 수와 부모별 자식 요소 수를 세어 넘는 즉시 끊는다.
   let openElements = 0;
+  let createdElements = 0;
   const elementChildren = new WeakMap<object, number>();
   type Adapter = typeof htmlTreeAdapter;
   const countChild = (parent: object, child: Parameters<Adapter['appendChild']>[1], delta: 1 | -1): void => {
@@ -211,6 +215,13 @@ export const loadBoundedHtml = (html: string): CheerioAPI => {
   };
   const treeAdapter: Adapter = {
     ...htmlTreeAdapter,
+    createElement(tagName, namespace, attrs) {
+      createdElements += 1;
+      if (createdElements > MAX_ELEMENTS) {
+        throw new HtmlRejectedError(`html has too many elements: > ${MAX_ELEMENTS}`);
+      }
+      return htmlTreeAdapter.createElement(tagName, namespace, attrs);
+    },
     appendChild(parent, child) {
       countChild(parent, child, 1);
       htmlTreeAdapter.appendChild(parent, child);
@@ -237,7 +248,8 @@ export const loadBoundedHtml = (html: string): CheerioAPI => {
   };
   // 정상 문자열(surrogate pair)은 그대로 두고 짝 없는 것만 U+FFFD 로 바꾼다.
   const $ = load(html.replace(/\p{Surrogate}/gu, '\uFFFD'), { treeAdapter });
-  // adapter 는 반환한 $ 에 남는다. 파서 스택 계수는 이번 파싱에만 쓴다.
+  // adapter 는 반환한 $ 에 남는다. 스택·요소 수 계수는 이번 파싱에만 쓴다.
+  treeAdapter.createElement = htmlTreeAdapter.createElement;
   delete treeAdapter.onItemPush;
   delete treeAdapter.onItemPop;
 

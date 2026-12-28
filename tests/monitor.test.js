@@ -2212,3 +2212,28 @@ test('loadBoundedHtml keeps the DOM of misnested and table markup identical to c
     assert.equal($('<p>later</p>').text(), 'later');
   }
 });
+
+// <p> 안에 닫지 않은 서식 태그를 쌓으면 이후 <p> 마다 parse5 가 전부 다시 만든다.
+const formattingBomb = (blocks) =>
+  `<p>${Array.from({ length: 240 }, (_, i) => `<b a=${i}>`).join('')}</p>` +
+  `<div>${'<p>x</p>'.repeat(1999)}</div>`.repeat(blocks);
+
+test('loadBoundedHtml limits total elements: 50000/50001, including recreated formatting elements', () => {
+  // html·head·body 3개 + div 26개 + i
+  const page = (elements) => {
+    let rest = elements - 3 - 26;
+    let html = '';
+    for (let i = 0; i < 26; i += 1) {
+      const n = Math.min(rest, 1999);
+      html += `<div>${'<i></i>'.repeat(n)}</div>`;
+      rest -= n;
+    }
+    assert.equal(rest, 0);
+    return html;
+  };
+  assert.equal(loadBoundedHtml(page(50_000))('*').length, 50_000);
+  assert.throws(() => loadBoundedHtml(page(50_001)), { name: 'HtmlRejectedError', message: /too many elements/ });
+  for (const blocks of [1, 10]) {
+    assert.throws(() => loadBoundedHtml(formattingBomb(blocks)), /too many elements/);
+  }
+});
