@@ -1,7 +1,8 @@
-import { load, type CheerioAPI } from 'cheerio';
+import { parse } from 'parse5';
 import { adapter as htmlTreeAdapter } from 'parse5-htmlparser2-tree-adapter';
 import type { Browser, BrowserContext, CDPSession, Page } from 'playwright-core';
 import { AppConfig } from './config.js';
+import { createQuery, type DomQuery } from './dom.js';
 import { HotdealPost } from './types.js';
 import { logger } from './logger.js';
 import { metrics } from './metrics.js';
@@ -171,9 +172,8 @@ const MAX_PARENT_DEPTH = 4;
 // 항상 한글 차단 문구를 동반하므로 그 문구만 신호로 남긴다.
 const ANTI_BOT_MARKERS = ['에펨코리아 보안 시스템', '수동 접속 갱신'];
 
-// 외부 HTML 파싱 상한. cheerio 1.2.0 이 쓰는 parse5 7·domutils 3 에는 수정판이 없어 입력 쪽에서 막는다.
-// parse5: 짝 없는 low surrogate 2개에 RangeError(GHSA-wp8c-jm64-5g84). domutils: 깊은 중첩에 .text() 스택 초과
-// (GHSA-f3vc-4w2g-4762), 중첩·형제가 많으면 .find() 가 이벤트 루프를 붙든다(GHSA-42h4-gpjh-8xhf, GHSA-qx47-vpjg-465w).
+// 외부 HTML 파싱 상한. 파싱과 조회는 동기 실행이라 거대하거나 병적인 문서는 폴링과 lease 갱신을 멈추고,
+// 깊은 중첩·서식 요소 재생성은 스택과 힙을 소진한다. 라이브러리의 수정과 별개로 입력 쪽에서 끊는다.
 const MAX_HTML_LENGTH = 5_000_000;
 const MAX_DOM_DEPTH = 256;
 const MAX_ELEMENT_CHILDREN = 2000;
@@ -192,7 +192,7 @@ export class HtmlRejectedError extends Error {
 const tooDeep = (): HtmlRejectedError => new HtmlRejectedError(`html nested too deeply: > ${MAX_DOM_DEPTH}`);
 
 /** 외부에서 받은 HTML 은 반드시 이 함수로 파싱한다. 상한을 넘으면 HtmlRejectedError 를 던진다. */
-export const loadBoundedHtml = (html: string): CheerioAPI => {
+export const loadBoundedHtml = (html: string): DomQuery => {
   if (html.length > MAX_HTML_LENGTH) {
     throw new HtmlRejectedError(`html too large: ${html.length} > ${MAX_HTML_LENGTH}`);
   }
@@ -247,16 +247,12 @@ export const loadBoundedHtml = (html: string): CheerioAPI => {
     },
   };
   // 정상 문자열(surrogate pair)은 그대로 두고 짝 없는 것만 U+FFFD 로 바꾼다.
-  const $ = load(html.replace(/\p{Surrogate}/gu, '\uFFFD'), { treeAdapter });
-  // adapter 는 반환한 $ 에 남는다. 스택·요소 수 계수는 이번 파싱에만 쓴다.
-  treeAdapter.createElement = htmlTreeAdapter.createElement;
-  delete treeAdapter.onItemPush;
-  delete treeAdapter.onItemPop;
+  const document = parse(html.replace(/\p{Surrogate}/gu, '\uFFFD'), { treeAdapter });
+  const $ = createQuery(document);
 
   // 빈 요소(void)나 파서가 옮긴 노드는 열린 요소 수와 어긋나므로 완성된 트리의 요소 깊이를 다시 본다.
   // 검사 자체가 스택을 넘지 않도록 재귀 없이 순회한다.
-  const root = $.root()[0]!;
-  const stack: Array<{ node: typeof root | (typeof root)['children'][number]; depth: number }> = [{ node: root, depth: 0 }];
+  const stack: Array<{ node: typeof document | (typeof document)['children'][number]; depth: number }> = [{ node: document, depth: 0 }];
   while (stack.length > 0) {
     const { node, depth } = stack.pop()!;
     if (!('children' in node)) {
@@ -1529,9 +1525,9 @@ const fetchCandidateBody = async (
   };
 };
 
-type CheerioNode = ReturnType<CheerioAPI>;
+type DomNode = ReturnType<DomQuery>;
 
-const getPublishedDate = ($node: CheerioNode, now: Date): string | undefined => {
+const getPublishedDate = ($node: DomNode, now: Date): string | undefined => {
   const candidates: string[] = [];
 
   const push = (value: string | undefined): void => {
@@ -1549,7 +1545,7 @@ const getPublishedDate = ($node: CheerioNode, now: Date): string | undefined => 
   push($node.find('time').first().attr('datetime'));
   push($node.find('time').first().text());
 
-  let current: CheerioNode = $node;
+  let current: DomNode = $node;
   for (let depth = 0; depth < MAX_PARENT_DEPTH; depth += 1) {
     const parent = current.parent();
     if (parent.length === 0) {
@@ -1590,7 +1586,7 @@ const getPublishedDate = ($node: CheerioNode, now: Date): string | undefined => 
   return undefined;
 };
 
-const extractFromCandidates = (doc: CheerioAPI, baseUrl: string, config: AppConfig): HotdealPost[] => {
+const extractFromCandidates = (doc: DomQuery, baseUrl: string, config: AppConfig): HotdealPost[] => {
   const result: HotdealPost[] = [];
   const used = new Map<string, number>();
   const now = new Date();
@@ -1673,7 +1669,7 @@ const extractFromCandidates = (doc: CheerioAPI, baseUrl: string, config: AppConf
   return result;
 };
 
-const extractWithFallback = (doc: CheerioAPI, baseUrl: string, config: AppConfig): HotdealPost[] => {
+const extractWithFallback = (doc: DomQuery, baseUrl: string, config: AppConfig): HotdealPost[] => {
   const posts = extractFromCandidates(doc, baseUrl, config);
   if (posts.length > 0) {
     return posts;
@@ -1813,7 +1809,7 @@ const fetchFromBoardSource = async (
           continue;
         }
 
-        let $: CheerioAPI;
+        let $: DomQuery;
         try {
           $ = loadBoundedHtml(fetched.body);
         } catch (error) {

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { load } from 'cheerio';
+import { parse, serialize } from 'parse5';
+import { adapter } from 'parse5-htmlparser2-tree-adapter';
 
 import {
   AntiBotBlockedError,
@@ -2133,13 +2134,15 @@ const boardHtml = `<html><body><table><tbody>
   <tr><td class="title"><a href="/9564843259">RTX 4080 오픈딜</a></td><td><time datetime="2026-01-02T03:04:05Z">어제</time></td></tr>
 </tbody></table></body></html>`;
 
-test('loadBoundedHtml parses normal and limit-sized pages exactly like cheerio', () => {
+const unbounded = (html) => serialize(parse(html, { treeAdapter: adapter }), { treeAdapter: adapter });
+
+test('loadBoundedHtml parses normal and limit-sized pages exactly like unbounded parse5', () => {
   for (const html of [
     boardHtml,
     `<ul>${'<li></li>'.repeat(2000)}</ul>`,
     `${'<b>'.repeat(250)}x`,
   ]) {
-    assert.equal(loadBoundedHtml(html).html(), load(html).html());
+    assert.equal(loadBoundedHtml(html).html(), unbounded(html));
   }
 });
 
@@ -2200,16 +2203,14 @@ test('loadBoundedHtml limits: element depth 256/257, siblings 2000/2001, length 
   assert.throws(() => loadBoundedHtml('x'.repeat(5_000_001)), /too large/);
 });
 
-test('loadBoundedHtml keeps the DOM of misnested and table markup identical to cheerio', () => {
+test('loadBoundedHtml keeps the DOM of misnested and table markup identical to unbounded parse5', () => {
   for (const html of [
     boardHtml,
     '<b><p>1</b>2</p><a href="/1"><div><a href="/2">3</a></div></a>',
     '<table><div>fostered</div>text<tr><td><b>x</table>y',
     '<template><tr><td>t</td></tr></template><select><option>a<option>b</select><svg><g/></svg>',
   ]) {
-    const $ = loadBoundedHtml(html);
-    assert.equal($.html(), load(html).html());
-    assert.equal($('<p>later</p>').text(), 'later');
+    assert.equal(loadBoundedHtml(html).html(), unbounded(html));
   }
 });
 
