@@ -21,7 +21,7 @@
     "test": "npm run build && node --test tests/*.js && TZ=Asia/Seoul node --test tests/kst/*.js"
   },
   "dependencies": {
-    "@aws-sdk/client-dynamodb": "^3.1197.0",
+    "@aws-sdk/client-dynamodb": "^3.1200.0",
     "@kubernetes/client-node": "^2.0.3",
     "@sparticuz/chromium-min": "^158.0.1",
     "boolbase": "^2.0.0",
